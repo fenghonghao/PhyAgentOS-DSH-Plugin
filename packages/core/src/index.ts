@@ -130,5 +130,5 @@ export type {
   WaitInvocationOptions,
   WaitInvocationResult,
 } from './tool-client.js'
-export { dispatchErrorOutcome, invocationOutcome, queryOutcome } from './tool-outcome.js'
+export { dispatchErrorOutcome, errorText, invocationOutcome, queryOutcome } from './tool-outcome.js'
 export type { ToolOutcome } from './tool-outcome.js'

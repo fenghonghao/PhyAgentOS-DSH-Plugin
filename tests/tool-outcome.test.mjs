@@ -7,6 +7,7 @@ import {
   ForgeToolClient,
   GatewayRequestError,
   dispatchErrorOutcome,
+  errorText,
   invocationOutcome,
   queryOutcome,
 } from '../packages/core/lib/index.js'
@@ -254,6 +255,18 @@ test('a failed dispatch is unknown for an action unless the gateway refused it, 
   assert.deepEqual(
     dispatchErrorOutcome(new Error('boom'), 'query'),
     { kind: 'failed', code: 'FORGE_INTERNAL', message: 'boom', retryable: false },
+  )
+
+  assert.equal(
+    errorText(new GatewayRequestError('POST /x: HTTP 400 {"raw":"…"}', 400, undefined, 'POST /x')),
+    'POST /x: HTTP 400',
+  )
+  assert.equal(
+    errorText(new GatewayRequestError('POST /x: HTTP 400 {"raw":"…"}', 400, {
+      code: 'INVALID_ARGUMENT',
+      message: 'bad arguments',
+    }, 'POST /x')),
+    'bad arguments',
   )
 })
 

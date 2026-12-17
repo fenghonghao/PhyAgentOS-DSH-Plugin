@@ -118,7 +118,7 @@ export function invocationOutcome(waited: WaitInvocationResult): ToolOutcome {
 /** Outcome when dispatching threw. `semantics` is the tool's declared semantics, when known. */
 export function dispatchErrorOutcome(error: unknown, semantics: string | undefined): ToolOutcome {
   if (error instanceof GatewayRequestError) {
-    const explanation = explanationOf(error)
+    const explanation = errorText(error)
     const fields = readError(error.body)
     if (fields.code !== undefined && fields.code.includes('OUTCOME_UNKNOWN')) {
       return unknownOutcome(fields.code, fields.message ?? explanation)
@@ -143,14 +143,25 @@ export function dispatchErrorOutcome(error: unknown, semantics: string | undefin
   }
 
   if (error instanceof ForgeError) {
-    return { kind: 'failed', code: error.code, message: stripCodePrefix(error), retryable: false }
+    return { kind: 'failed', code: error.code, message: errorText(error), retryable: false }
   }
 
-  const message = error instanceof Error ? error.message : String(error)
+  const message = errorText(error)
   if (semantics === 'query') {
     return { kind: 'failed', code: 'FORGE_INTERNAL', message, retryable: false }
   }
   return unknownOutcome(undefined, message)
+}
+
+/** Words for a failed request that never include the response text: the Gateway's own message, or the request and its HTTP status. */
+export function errorText(error: unknown): string {
+  if (error instanceof GatewayRequestError) {
+    if (error.body?.message !== undefined) return error.body.message
+    return explanationOf(error)
+  }
+  if (error instanceof ForgeError) return stripCodePrefix(error)
+  if (error instanceof Error) return error.message
+  return String(error)
 }
 
 function asRecord(value: unknown): Record<string, unknown> | undefined {
