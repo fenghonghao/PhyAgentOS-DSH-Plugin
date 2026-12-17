@@ -44,6 +44,12 @@ export interface CodeKernelOptions {
   readonly cwd: string
   /** Used from task 4 on. */
   readonly dispatch: KernelDispatch
+  /**
+   * Called when running code is told to stop (`ended` false), and when the process ends:
+   * reset, dispose, exit or kill (`ended` true), whether or not code is running.
+   * The run in progress returns, and a reset starts the new process, only after the promise settles.
+   */
+  readonly onStop?: (ended: boolean) => Promise<void>
   /** How long stopped code may take to finish before the process is ended (default 5000). */
   readonly graceMs?: number
 }
@@ -115,6 +121,7 @@ interface ActiveRun {
   endTimer?: NodeJS.Timeout
   abort?: AbortSignal
   abortListener?: () => void
+  stopHook?: Promise<void>
 }
 
 interface KernelProcess {
@@ -142,6 +149,7 @@ interface KernelProcess {
   scanner: OutputScanner | null
   onReady?: () => void
   onStartFailure?: (detail: string) => void
+  endHook?: Promise<void>
 }
 
 function describeExit(info: ExitInfo): string {
@@ -169,6 +177,7 @@ export class CodeKernel {
   private readonly python: string | (() => Promise<string>)
   private readonly cwd: string
   private readonly dispatch: KernelDispatch
+  private readonly onStop: ((ended: boolean) => Promise<void>) | undefined
   private readonly graceMs: number
   private queue: Promise<void> = Promise.resolve()
   private disposed = false
@@ -177,11 +186,13 @@ export class CodeKernel {
   private activeRun: ActiveRun | null = null
   private lossPending = false
   private nextExecId = 1
+  private lastEndHook: Promise<void> = Promise.resolve()
 
   constructor(options: CodeKernelOptions) {
     this.python = options.python
     this.cwd = options.cwd
     this.dispatch = options.dispatch
+    this.onStop = options.onStop
     this.graceMs = options.graceMs ?? DEFAULT_GRACE_MS
   }
 
@@ -206,6 +217,7 @@ export class CodeKernel {
     const proc = this.proc
     this.proc = null
     if (proc !== null) await this.endProcess(proc)
+    await this.lastEndHook
   }
 
   private async execute(code: string, options: KernelRunOptions): Promise<KernelRunResult> {
@@ -229,6 +241,8 @@ export class CodeKernel {
     let variablesLost = false
     if (this.proc === null || !this.proc.alive) {
       this.proc = null
+      await this.lastEndHook
+      if (this.disposed || options.signal?.aborted) return notRun()
       const lost = this.lossPending
       const started = await this.startProcess()
       this.lossPending = false
@@ -548,6 +562,36 @@ export class CodeKernel {
     if (this.activeRun === run) this.activeRun = null
   }
 
+  private callOnStop(ended: boolean): Promise<void> {
+    const hook = this.onStop
+    if (hook === undefined) return Promise.resolve()
+    try {
+      return Promise.resolve(hook(ended)).catch(() => undefined)
+    } catch {
+      return Promise.resolve()
+    }
+  }
+
+  private notifyEnded(proc: KernelProcess): Promise<void> {
+    if (proc.endHook === undefined) {
+      const hook = this.callOnStop(true)
+      proc.endHook = hook
+      this.lastEndHook = Promise.all([this.lastEndHook, hook]).then(() => undefined)
+    }
+    return proc.endHook
+  }
+
+  private settleRun(run: ActiveRun, result: KernelRunResult): void {
+    const hooks: Promise<void>[] = []
+    if (run.stopHook !== undefined) hooks.push(run.stopHook)
+    if (run.process.endHook !== undefined) hooks.push(run.process.endHook)
+    if (hooks.length === 0) {
+      run.resolve(result)
+      return
+    }
+    void Promise.all(hooks).then(() => { run.resolve(result) })
+  }
+
   private finishDone(run: ActiveRun): void {
     if (run.settled || run.killing) return
     run.settled = true
@@ -563,7 +607,7 @@ export class CodeKernel {
       ended: !run.process.alive,
       elapsedMs: Date.now() - run.execStartedAt,
     }
-    run.resolve(result)
+    this.settleRun(run, result)
   }
 
   private finishCrash(run: ActiveRun, info: ExitInfo): void {
@@ -582,7 +626,7 @@ export class CodeKernel {
       ended: true,
       elapsedMs: Date.now() - run.execStartedAt,
     }
-    run.resolve(result)
+    this.settleRun(run, result)
   }
 
   private finishKilled(run: ActiveRun): void {
@@ -604,7 +648,7 @@ export class CodeKernel {
       ended: true,
       elapsedMs: Date.now() - run.execStartedAt,
     }
-    run.resolve(result)
+    this.settleRun(run, result)
   }
 
   private requestStop(run: ActiveRun, reason: 'aborted' | 'timeout'): void {
@@ -620,6 +664,8 @@ export class CodeKernel {
   private initiateStop(run: ActiveRun): void {
     if (run.settled || run.stopInitiated) return
     run.stopInitiated = true
+    const stopHook = this.callOnStop(false)
+    run.stopHook = stopHook
     const pending = [...run.pendingCalls]
     if (pending.length === 0) {
       this.sendSigint(run)
@@ -629,7 +675,7 @@ export class CodeKernel {
       call.stopping = true
       call.controller.abort()
     }
-    void Promise.all(pending.map(call => call.dispatch)).then(() => {
+    void Promise.all([...pending.map(call => call.dispatch), stopHook]).then(() => {
       if (run.settled) return
       const proc = run.process
       if (!proc.alive) return
@@ -772,6 +818,7 @@ export class CodeKernel {
       proc.resolveExited(info)
     }
     this.beginCleanup(proc)
+    void this.notifyEnded(proc)
     if (!proc.ready) {
       proc.onStartFailure?.(describeExit(info))
       return
@@ -847,6 +894,7 @@ export class CodeKernel {
 
   private async endProcess(proc: KernelProcess): Promise<void> {
     proc.ending = true
+    const hook = this.notifyEnded(proc)
     if (proc.alive) {
       proc.input.end()
       const exited = await waitFor(proc.exited, STREAM_DRAIN_MS)
@@ -860,6 +908,7 @@ export class CodeKernel {
       else await proc.cleanupDone
     }
     await proc.cleanupDone
+    await hook
   }
 
   private async stopFailedStart(proc: KernelProcess): Promise<void> {

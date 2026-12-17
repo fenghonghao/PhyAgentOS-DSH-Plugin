@@ -583,6 +583,68 @@ def _tool_head(spec):
     return f"{_signature(spec)}  {spec.get('semantics', '')}"
 
 
+def _merge_arguments(name, args, kwargs):
+    if len(args) > 1:
+        raise TypeError(f'{name}() takes at most one positional argument besides the tool id')
+    if args and not isinstance(args[0], dict):
+        raise TypeError(f'the positional argument of {name}() must be a dict')
+    arguments = {}
+    if args:
+        arguments.update(args[0])
+    arguments.update(kwargs)
+    return arguments
+
+
+class Call:
+    """A tool call started with a handle's start()."""
+
+    def __init__(self, skill, tool, call, invocation_id=None):
+        self.skill = skill
+        self.tool = tool
+        self.invocation_id = invocation_id
+        self._call = call
+        self._has_result = False
+        self._result = None
+        self._error = None
+
+    def wait(self, timeout=None):
+        if self._has_result:
+            if self._error is not None:
+                raise self._error
+            return self._result
+        params = {'call': self._call}
+        if timeout is not None:
+            params['timeout_ms'] = int(timeout * 1000)
+        try:
+            reply = _rpc('wait', params)
+        except ToolError as error:
+            self._error = error
+            self._has_result = True
+            _rpc('release', {'call': self._call})
+            raise
+        if not reply.get('finished'):
+            raise TimeoutError(f'{self.skill} {self.tool} has not finished after {timeout} s')
+        self._result = _images_from_value(reply.get('outputs'), f'{self.skill} {self.tool}')
+        self._has_result = True
+        _rpc('release', {'call': self._call})
+        return self._result
+
+    def cancel(self):
+        return _rpc('cancel', {'call': self._call})['status']
+
+    def done(self):
+        if self._has_result:
+            return True
+        return bool(_rpc('poll', {'call': self._call})['done'])
+
+    def __repr__(self):
+        state = 'running'
+        if self._has_result:
+            state = 'failed' if self._error is not None else 'succeeded'
+        invocation = f', invocation {self.invocation_id}' if self.invocation_id is not None else ''
+        return f'Call({self.skill} {self.tool}{invocation}, {state})'
+
+
 class _Skill:
     def __init__(self, skill, specs):
         self._skill = skill
@@ -598,24 +660,29 @@ class _Skill:
         return _ToolPath(self, name)
 
     def call(self, tool_id, *args, **kwargs):
-        if len(args) > 1:
-            raise TypeError('call() takes at most one positional argument besides the tool id')
-        if args and not isinstance(args[0], dict):
-            raise TypeError('the positional argument of call() must be a dict')
+        arguments = _merge_arguments('call', args, kwargs)
         spec = self._by_id.get(tool_id)
         if spec is None:
             raise ToolError(code='FORGE_CODE_UNKNOWN_TOOL', message=f"{self._skill} has no tool '{tool_id}'")
-        arguments = {}
-        if args:
-            arguments.update(args[0])
-        arguments.update(kwargs)
-        encoded = _encode_value(arguments)
         return _rpc('tool', {
             'skill': self._skill,
             'tool': tool_id,
-            'arguments': encoded,
+            'arguments': _encode_value(arguments),
             'semantics': spec.get('semantics'),
         })
+
+    def start(self, tool_id, *args, **kwargs):
+        arguments = _merge_arguments('start', args, kwargs)
+        spec = self._by_id.get(tool_id)
+        if spec is None:
+            raise ToolError(code='FORGE_CODE_UNKNOWN_TOOL', message=f"{self._skill} has no tool '{tool_id}'")
+        reply = _rpc('start', {
+            'skill': self._skill,
+            'tool': tool_id,
+            'arguments': _encode_value(arguments),
+            'semantics': spec.get('semantics'),
+        })
+        return Call(self._skill, tool_id, reply['call'], reply.get('invocation_id'))
 
 
 class _ToolPath:

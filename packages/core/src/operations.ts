@@ -100,7 +100,50 @@ interface CodeSessionState {
   readonly kernel: CodeKernel
   queue: Promise<void>
   calls: CodeCallRecord[] | undefined
+  readonly pending: CodeCallRecord[]
+  readonly started: Map<string, StartedCall>
+  nextCall: number
+  disposing?: Map<object, DisposedCall>
   readonly specs: Map<string, { readonly startedAt: string; readonly tools: Map<string, GatewayTool> }>
+}
+
+interface StartedCall {
+  readonly id: string
+  readonly token: object
+  readonly skill: string
+  readonly tool: string
+  readonly semantics: string | undefined
+  readonly arguments: Record<string, unknown>
+  invocationId?: string
+  readonly startedAt: number
+  controller?: AbortController
+  settled?: Promise<void>
+  outcome?: ToolOutcome
+  status?: CodeCallRecord['status']
+  cancelRequested: boolean
+  calls?: CodeCallRecord[]
+  record?: CodeCallRecord
+}
+
+interface DisposedCall {
+  readonly skill: string
+  readonly tool: string
+  readonly invocationId?: string
+  readonly outcome: ToolOutcome
+}
+
+async function waitFor(promise: Promise<unknown>, ms: number): Promise<boolean> {
+  let timer: NodeJS.Timeout | undefined
+  try {
+    return await Promise.race([
+      promise.then(() => true),
+      new Promise<boolean>(resolve => {
+        timer = setTimeout(() => resolve(false), ms)
+      }),
+    ])
+  } finally {
+    if (timer !== undefined) clearTimeout(timer)
+  }
 }
 
 export interface ForgeOperationsOptions {
@@ -824,12 +867,30 @@ export class ForgeOperations {
       const state = this.codeSessions.get(session)
       if (state === undefined) return
       this.codeSessions.delete(session)
-      await state.kernel.dispose()
+      await this.disposeCodeState(session, state)
       return
     }
-    const states = [...this.codeSessions.values()]
+    const states = [...this.codeSessions.entries()]
     this.codeSessions.clear()
-    await Promise.all(states.map(state => state.kernel.dispose()))
+    await Promise.all(states.map(([name, state]) => this.disposeCodeState(name, state)))
+  }
+
+  private async disposeCodeState(session: string, state: CodeSessionState): Promise<void> {
+    const cancelled = new Map<object, DisposedCall>()
+    state.disposing = cancelled
+    await state.kernel.dispose()
+    const calls = [...cancelled.values()]
+    void this.events.append('code.dispose', {
+      session,
+      cancelled: calls.length,
+      unconfirmed: calls
+        .filter(call => call.outcome.kind === 'unknown')
+        .map(call => ({
+          skill: call.skill,
+          tool: call.tool,
+          ...(call.invocationId === undefined ? {} : { invocationId: call.invocationId }),
+        })),
+    })
   }
 
   private async runCode(
@@ -838,7 +899,7 @@ export class ForgeOperations {
     code: string,
     options: KernelRunOptions,
   ): Promise<CodeRunResult> {
-    state.calls = []
+    state.calls = state.pending.splice(0)
     try {
       const kernelResult = await state.kernel.run(code, { ...options, timeoutMs: options.timeoutMs ?? 300000 })
       const calls = state.calls.map(call => ({ ...call }))
@@ -868,11 +929,15 @@ export class ForgeOperations {
       python: () => this.codePython(),
       cwd: join(this.paths.runtime, 'code', directory),
       dispatch: (method, params, signal) => this.dispatch(state, method, params, signal),
+      onStop: ended => this.onCodeStop(state, ended),
     })
     state = {
       kernel,
       queue: Promise.resolve(),
       calls: undefined,
+      pending: [],
+      started: new Map(),
+      nextCall: 1,
       specs: new Map(),
     }
     this.codeSessions.set(session, state)
@@ -925,6 +990,15 @@ export class ForgeOperations {
       const tool = typeof params['tool'] === 'string' ? params['tool'] : ''
       return this.dispatchTool(state, skill, tool, params, signal)
     }
+    if (method === 'start') {
+      const skill = typeof params['skill'] === 'string' ? params['skill'] : ''
+      const tool = typeof params['tool'] === 'string' ? params['tool'] : ''
+      return this.dispatchStart(state, skill, tool, params, signal)
+    }
+    if (method === 'wait') return this.dispatchWait(state, params)
+    if (method === 'cancel') return this.dispatchCancel(state, params)
+    if (method === 'poll') return this.dispatchPoll(state, params)
+    if (method === 'release') return this.dispatchRelease(state, params)
     return this.codeReply(
       { kind: 'failed', code: 'FORGE_INTERNAL', message: `unknown request ${method}`, retryable: false },
       {},
@@ -949,7 +1023,9 @@ export class ForgeOperations {
     }
     const spec = state.specs.get(skill)?.tools.get(tool)
     const semantics = spec !== undefined ? spec.semantics : requestSemantics
+    const token = {}
     const called = await this.codeToolCall(skill, tool, args, spec, semantics, signal)
+    this.noteDisposedCall(state, token, skill, tool, called.invocationId, called.outcome, called.cancelRequested)
     this.addCodeCall(state, this.codeCallRecord(skill, tool, args, startedAt, called.outcome, {
       ...(called.invocationId === undefined ? {} : { invocationId: called.invocationId }),
       cancelRequested: called.cancelRequested,
@@ -958,6 +1034,276 @@ export class ForgeOperations {
       skill,
       tool,
       ...(called.invocationId === undefined ? {} : { invocationId: called.invocationId }),
+    })
+  }
+
+  private async dispatchStart(
+    state: CodeSessionState,
+    skill: string,
+    tool: string,
+    params: Record<string, unknown>,
+    requestSignal: AbortSignal,
+  ): Promise<KernelReply> {
+    const rawArgs = params['arguments']
+    const args = (typeof rawArgs === 'object' && rawArgs !== null && !Array.isArray(rawArgs) ? rawArgs : {}) as Record<string, unknown>
+    const requestSemantics = typeof params['semantics'] === 'string' ? params['semantics'] : undefined
+    const startedAt = Date.now()
+    const checked = await this.codeSkillCheck(state, skill, true)
+    if ('failed' in checked) {
+      this.addCodeCall(state, this.codeCallRecord(skill, tool, args, startedAt, checked.failed))
+      return this.codeReply(checked.failed, { skill, tool })
+    }
+    const spec = state.specs.get(skill)?.tools.get(tool)
+    const semantics = spec !== undefined ? spec.semantics : requestSemantics
+    const controller = new AbortController()
+    if (semantics === 'query') {
+      const call = this.newStartedCall(state, skill, tool, semantics, args, startedAt, undefined, controller)
+      this.registerStartedCall(state, call)
+      call.settled = this.finishStartedCall(
+        state,
+        call,
+        this.startQueryCall(call, args, spec, semantics, controller.signal),
+      )
+      if (requestSignal.aborted) {
+        call.cancelRequested = true
+        controller.abort()
+        await waitFor(call.settled, 5000)
+      }
+      return { ok: true, value: { call: call.id } }
+    }
+    let dispatched: Record<string, unknown>
+    try {
+      dispatched = await this.toolCall(skill, tool, args, {
+        wait: false,
+        ...(spec === undefined ? {} : { spec }),
+      })
+    } catch (error) {
+      const outcome = dispatchErrorOutcome(error, semantics)
+      this.addCodeCall(state, this.codeCallRecord(skill, tool, args, startedAt, outcome))
+      return this.codeReply(outcome, { skill, tool })
+    }
+    const invocationId = dispatched['invocationId']
+    if (typeof invocationId !== 'string') {
+      const settled = await this.settleDispatched(skill, semantics, dispatched, controller.signal)
+      this.addCodeCall(state, this.codeCallRecord(skill, tool, args, startedAt, settled.outcome))
+      return this.codeReply(settled.outcome, { skill, tool })
+    }
+    const call = this.newStartedCall(state, skill, tool, semantics, args, startedAt, invocationId, controller)
+    this.registerStartedCall(state, call)
+    call.settled = this.finishStartedCall(
+      state,
+      call,
+      this.settleDispatched(skill, semantics, dispatched, controller.signal),
+    )
+    if (requestSignal.aborted) {
+      call.cancelRequested = true
+      controller.abort()
+      await waitFor(call.settled, 5000)
+    }
+    return { ok: true, value: { call: call.id, invocation_id: invocationId } }
+  }
+
+  private newStartedCall(
+    state: CodeSessionState,
+    skill: string,
+    tool: string,
+    semantics: string | undefined,
+    args: Record<string, unknown>,
+    startedAt: number,
+    invocationId: string | undefined,
+    controller: AbortController,
+  ): StartedCall {
+    const id = `c${state.nextCall}`
+    state.nextCall += 1
+    return {
+      id,
+      token: {},
+      skill,
+      tool,
+      semantics,
+      arguments: summarizeImages(args) as Record<string, unknown>,
+      ...(invocationId === undefined ? {} : { invocationId }),
+      startedAt,
+      controller,
+      cancelRequested: false,
+    }
+  }
+
+  private registerStartedCall(state: CodeSessionState, call: StartedCall): void {
+    state.started.set(call.id, call)
+    const calls = state.calls
+    if (calls === undefined) return
+    const record: CodeCallRecord = {
+      skill: call.skill,
+      tool: call.tool,
+      arguments: call.arguments,
+      elapsedMs: Date.now() - call.startedAt,
+      status: 'running',
+      ...(call.invocationId === undefined ? {} : { invocationId: call.invocationId }),
+    }
+    calls.push(record)
+    call.calls = calls
+    call.record = record
+  }
+
+  private startQueryCall(
+    call: StartedCall,
+    args: Record<string, unknown>,
+    spec: GatewayTool | undefined,
+    semantics: string | undefined,
+    signal: AbortSignal,
+  ): Promise<{ readonly outcome: ToolOutcome; readonly cancelRequested: boolean }> {
+    return this.toolCall(call.skill, call.tool, args, {
+      wait: false,
+      ...(spec === undefined ? {} : { spec }),
+      signal,
+    }).then(
+      async dispatched => {
+        const invocationId = dispatched['invocationId']
+        if (typeof invocationId === 'string') call.invocationId = invocationId
+        return this.settleDispatched(call.skill, semantics, dispatched, signal)
+      },
+      (error: unknown) => {
+        if (signal.aborted) {
+          return {
+            outcome: { kind: 'stopped', message: 'the query was abandoned' },
+            cancelRequested: true,
+          } as const
+        }
+        return { outcome: dispatchErrorOutcome(error, semantics), cancelRequested: false } as const
+      },
+    )
+  }
+
+  private async finishStartedCall(
+    state: CodeSessionState,
+    call: StartedCall,
+    settled: Promise<{ readonly outcome: ToolOutcome; readonly cancelRequested: boolean }>,
+  ): Promise<void> {
+    let result: { readonly outcome: ToolOutcome; readonly cancelRequested: boolean }
+    try {
+      result = await settled
+    } catch (error) {
+      result = { outcome: dispatchErrorOutcome(error, call.semantics), cancelRequested: false }
+    }
+    call.outcome = result.outcome
+    if (result.cancelRequested) call.cancelRequested = true
+    this.finalizeStartedCall(state, call)
+  }
+
+  private finalizeStartedCall(state: CodeSessionState, call: StartedCall): void {
+    const outcome = call.outcome
+    if (outcome === undefined) return
+    const record = this.codeCallRecord(call.skill, call.tool, call.arguments, call.startedAt, outcome, {
+      ...(call.invocationId === undefined ? {} : { invocationId: call.invocationId }),
+      cancelRequested: call.cancelRequested,
+    })
+    if (call.calls !== undefined && call.record !== undefined && state.calls === call.calls) {
+      const index = call.calls.indexOf(call.record)
+      if (index === -1) call.calls.push(record)
+      else call.calls[index] = record
+    } else {
+      const entry: CodeCallRecord = { ...record, startedEarlier: true }
+      if (state.calls !== undefined) state.calls.push(entry)
+      else state.pending.push(entry)
+    }
+    this.noteDisposedCall(state, call.token, call.skill, call.tool, call.invocationId, outcome, call.cancelRequested)
+  }
+
+  private async dispatchWait(state: CodeSessionState, params: Record<string, unknown>): Promise<KernelReply> {
+    const id = typeof params['call'] === 'string' ? params['call'] : ''
+    const call = state.started.get(id)
+    if (call === undefined) return this.unknownCallReply(id)
+    const timeout = typeof params['timeout_ms'] === 'number' ? params['timeout_ms'] : undefined
+    if (call.outcome === undefined && call.status === undefined) {
+      const settled = call.settled
+      if (settled !== undefined) {
+        if (timeout === undefined) {
+          await settled
+        } else {
+          const finished = await waitFor(settled, Math.max(0, timeout))
+          if (!finished) return { ok: true, value: { finished: false } }
+        }
+      }
+    }
+    const outcome = call.outcome
+    if (outcome === undefined) return this.unknownCallReply(id)
+    const source = {
+      skill: call.skill,
+      tool: call.tool,
+      ...(call.invocationId === undefined ? {} : { invocationId: call.invocationId }),
+    }
+    if (outcome.kind === 'succeeded') return { ok: true, value: { finished: true, outputs: outcome.outputs } }
+    return this.codeReply(outcome, source)
+  }
+
+  private async dispatchCancel(state: CodeSessionState, params: Record<string, unknown>): Promise<KernelReply> {
+    const id = typeof params['call'] === 'string' ? params['call'] : ''
+    const call = state.started.get(id)
+    if (call === undefined) return this.unknownCallReply(id)
+    if (call.outcome === undefined && call.status === undefined) {
+      call.cancelRequested = true
+      call.controller?.abort()
+      if (call.settled !== undefined) await call.settled
+    }
+    const status = call.outcome?.kind ?? call.status
+    if (status === undefined) return this.unknownCallReply(id)
+    return { ok: true, value: { status } }
+  }
+
+  private dispatchPoll(state: CodeSessionState, params: Record<string, unknown>): KernelReply {
+    const id = typeof params['call'] === 'string' ? params['call'] : ''
+    const call = state.started.get(id)
+    if (call === undefined) return this.unknownCallReply(id)
+    return { ok: true, value: { done: call.outcome !== undefined || call.status !== undefined } }
+  }
+
+  private dispatchRelease(state: CodeSessionState, params: Record<string, unknown>): KernelReply {
+    const id = typeof params['call'] === 'string' ? params['call'] : ''
+    const call = state.started.get(id)
+    if (call === undefined) return this.unknownCallReply(id)
+    call.status = call.outcome?.kind ?? call.status
+    call.outcome = undefined
+    call.settled = undefined
+    call.controller = undefined
+    call.calls = undefined
+    call.record = undefined
+    return { ok: true, value: null }
+  }
+
+  private unknownCallReply(id: string): KernelReply {
+    return this.codeReply(
+      { kind: 'failed', code: 'FORGE_INTERNAL', message: `unknown call ${id}`, retryable: false },
+      {},
+    )
+  }
+
+  private async onCodeStop(state: CodeSessionState, ended: boolean): Promise<void> {
+    const active = [...state.started.values()].filter(call => call.outcome === undefined && call.status === undefined)
+    for (const call of active) {
+      call.cancelRequested = true
+      call.controller?.abort()
+    }
+    await Promise.all(active.map(call => call.settled ?? Promise.resolve()))
+    if (ended) state.started.clear()
+  }
+
+  private noteDisposedCall(
+    state: CodeSessionState,
+    token: object,
+    skill: string,
+    tool: string,
+    invocationId: string | undefined,
+    outcome: ToolOutcome,
+    cancelRequested: boolean,
+  ): void {
+    const disposing = state.disposing
+    if (!cancelRequested || disposing === undefined || disposing.has(token)) return
+    disposing.set(token, {
+      skill,
+      tool,
+      ...(invocationId === undefined ? {} : { invocationId }),
+      outcome,
     })
   }
 
