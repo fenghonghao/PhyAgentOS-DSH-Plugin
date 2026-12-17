@@ -131,10 +131,11 @@ def _run_cell(message):
             _send({'op': 'started', 'id': cell_id})
             _flush_streams()
             _write_marker(marker, b'begin', cell_id)
-            _execute_source(source, cell_number)
-            with CALL_LOCK:
-                pass
-            STATE['running'] = False
+            try:
+                _execute_source(source, cell_number)
+            finally:
+                with CALL_LOCK:
+                    STATE['running'] = False
         except BaseException as exc:
             STATE['running'] = False
             if error is None:

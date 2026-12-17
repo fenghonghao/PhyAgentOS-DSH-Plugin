@@ -441,7 +441,7 @@ export class CodeKernel {
       return
     }
     const run = this.activeRun
-    if (run === null || run.process !== proc || run.settled) return
+    if (run === null || run.process !== proc || run.settled || run.killing) return
     if (record.op === 'started' && record.id === run.id) {
       if (!run.started) {
         run.started = true
@@ -586,7 +586,6 @@ export class CodeKernel {
     if (this.proc === proc) this.proc = null
     proc.reportedEnd = true
     this.lossPending = true
-    if (proc.alive) proc.child.kill('SIGKILL')
     const result: KernelRunResult = {
       ok: false,
       output,
@@ -738,7 +737,21 @@ export class CodeKernel {
   private handleGrace(run: ActiveRun): void {
     if (run.settled || run.done || !run.process.alive || run.killing) return
     run.killing = true
-    void this.abortPendingCalls(run).then(() => {
+    const proc = run.process
+    const pending = [...run.pendingCalls]
+    for (const call of pending) {
+      call.stopping = true
+      call.controller.abort()
+    }
+    if (this.proc === proc) this.proc = null
+    proc.reportedEnd = true
+    this.lossPending = true
+    if (proc.alive) proc.child.kill('SIGKILL')
+    void Promise.all([
+      proc.exited,
+      ...pending.map(call => call.dispatch),
+    ]).then(() => {
+      for (const call of pending) run.pendingCalls.delete(call)
       if (run.settled) return
       this.finishKilled(run)
     })
