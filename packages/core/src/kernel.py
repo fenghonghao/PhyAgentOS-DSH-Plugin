@@ -6,6 +6,7 @@ import json
 import linecache
 import os
 import platform
+import pydoc
 import re
 import signal
 import subprocess
@@ -16,6 +17,8 @@ import types
 
 STATE = {'running': False, 'sending': False, 'pending': False, 'stopped': False}
 SEND_LOCK = threading.Lock()
+CALL_LOCK = threading.Lock()
+_CALL_SEQ = 0
 NAMESPACE = {}
 _STDOUT = None
 _STDERR = None
@@ -129,6 +132,8 @@ def _run_cell(message):
             _flush_streams()
             _write_marker(marker, b'begin', cell_id)
             _execute_source(source, cell_number)
+            with CALL_LOCK:
+                pass
             STATE['running'] = False
         except BaseException as exc:
             STATE['running'] = False
@@ -159,6 +164,355 @@ def _run_cell(message):
             pass
 
 
+class ToolError(Exception):
+    """A tool call that failed or was refused."""
+
+    def __init__(self, message='', code=None, retryable=False, details=None, skill=None, tool=None, invocation_id=None):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.retryable = retryable
+        self.details = details
+        self.skill = skill
+        self.tool = tool
+        self.invocation_id = invocation_id
+
+    def __str__(self):
+        if self.code:
+            text = f'{self.code}: {self.message}'
+        else:
+            text = self.message
+        if self.retryable:
+            text += ' [retryable]'
+        if self.skill and self.tool:
+            text += f' ({self.skill} {self.tool})'
+        return text
+
+
+class OutcomeUnknown(ToolError):
+    """A tool call whose outcome could not be confirmed."""
+
+    def __init__(self, message='', code=None, retryable=False, details=None, skill=None, tool=None, invocation_id=None):
+        super().__init__(message, code=code, retryable=False, details=details, skill=skill, tool=tool, invocation_id=invocation_id)
+
+
+class ToolStopped(ToolError):
+    """A tool call that stopped without the code asking it to."""
+
+
+def _error_from_reply(error):
+    kind = error.get('kind')
+    kwargs = {
+        'message': error.get('message') or '',
+        'code': error.get('code'),
+        'retryable': bool(error.get('retryable', False)),
+        'details': error.get('details'),
+        'skill': error.get('skill'),
+        'tool': error.get('tool'),
+        'invocation_id': error.get('invocationId'),
+    }
+    if kind == 'unknown':
+        return OutcomeUnknown(**kwargs)
+    if kind == 'stopped':
+        return ToolStopped(**kwargs)
+    return ToolError(**kwargs)
+
+
+def _rpc(method, params):
+    global _CALL_SEQ
+    if not STATE['running']:
+        raise RuntimeError('tools can only be called while code is running')
+    with CALL_LOCK:
+        if not STATE['running']:
+            raise RuntimeError('tools can only be called while code is running')
+        _CALL_SEQ += 1
+        call_id = _CALL_SEQ
+        message = {'op': 'call', 'id': call_id, 'method': method, 'params': params}
+        if STATE['stopped']:
+            message['after_stop'] = True
+        _send(message)
+        while True:
+            line = RX.readline()
+            if not line:
+                raise RuntimeError('the host closed the connection')
+            try:
+                reply = json.loads(line)
+            except Exception:
+                continue
+            if isinstance(reply, dict) and reply.get('op') == 'reply' and reply.get('id') == call_id:
+                break
+        if reply.get('ok'):
+            return reply.get('value')
+        error = reply.get('error')
+        if not isinstance(error, dict):
+            error = {'message': 'the tool request failed'}
+        if error.get('kind') == 'interrupted':
+            STATE['stopped'] = True
+            if threading.current_thread() is not threading.main_thread():
+                signal.pthread_kill(threading.main_thread().ident, signal.SIGINT)
+            raise KeyboardInterrupt
+        raise _error_from_reply(error)
+
+
+def _encode_value(value):
+    if isinstance(value, dict):
+        return {key: _encode_value(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_encode_value(item) for item in value]
+    tolist = getattr(value, 'tolist', None)
+    if callable(tolist):
+        return _encode_value(tolist())
+    json.dumps(value, allow_nan=False)
+    return value
+
+
+_TYPE_NAMES = {
+    'string': 'str',
+    'number': 'float',
+    'integer': 'int',
+    'boolean': 'bool',
+    'object': 'dict',
+}
+
+
+def _ref_name(ref):
+    for prefix in ('#/$defs/', '#/definitions/'):
+        if ref.startswith(prefix):
+            return ref[len(prefix):]
+    return None
+
+
+def _type_name(name, schema, root, refs):
+    if name == 'array':
+        items = schema.get('items')
+        if isinstance(items, dict):
+            element = _type_text(items, root, refs)
+            if element != 'any':
+                return f'list[{element}]'
+        return 'list'
+    return _TYPE_NAMES.get(name, 'any')
+
+
+def _type_text(schema, root, refs=()):
+    if not isinstance(schema, dict):
+        return 'any'
+    ref = schema.get('$ref')
+    if isinstance(ref, str):
+        name = _ref_name(ref)
+        if name is None:
+            return 'any'
+        if ref.startswith('#/$defs/'):
+            definitions = root.get('$defs')
+        else:
+            definitions = root.get('definitions')
+        target = definitions.get(name) if isinstance(definitions, dict) else None
+        if isinstance(target, dict) and name not in refs:
+            return _type_text(target, root, refs + (name,))
+        return name
+    enum = schema.get('enum')
+    if isinstance(enum, list):
+        return '|'.join(repr(value) for value in enum)
+    for key in ('anyOf', 'oneOf'):
+        options = schema.get(key)
+        if isinstance(options, list):
+            parts = []
+            for option in options:
+                if isinstance(option, dict) and option.get('type') == 'null':
+                    continue
+                parts.append(_type_text(option, root, refs))
+            return '|'.join(parts) if parts else 'any'
+    schema_type = schema.get('type')
+    if isinstance(schema_type, list):
+        parts = [_type_name(item, schema, root, refs) for item in schema_type if item != 'null']
+        return '|'.join(parts) if parts else 'any'
+    if isinstance(schema_type, str):
+        return _type_name(schema_type, schema, root, refs)
+    return 'any'
+
+
+def _tool_parameters(spec):
+    schema = spec.get('input_schema')
+    if not isinstance(schema, dict):
+        return None
+    properties = schema.get('properties')
+    if not isinstance(properties, dict):
+        return None
+    required = schema.get('required')
+    required_names = set(required) if isinstance(required, list) else set()
+    names = [name for name in properties if name in required_names]
+    names.extend(name for name in properties if name not in required_names)
+    return schema, properties, required_names, names
+
+
+def _signature(spec):
+    tool_id = spec.get('tool_id', '')
+    parameters = _tool_parameters(spec)
+    if parameters is None:
+        return f'{tool_id}(...)'
+    schema, properties, required_names, names = parameters
+    parts = []
+    for name in names:
+        prop = properties.get(name)
+        if not isinstance(prop, dict):
+            prop = {}
+        type_text = _type_text(prop, schema)
+        if name in required_names:
+            parts.append(f'{name}: {type_text}')
+        elif 'default' in prop:
+            parts.append(f'{name}: {type_text} = {repr(prop["default"])}')
+        else:
+            parts.append(f'{name}?: {type_text}')
+    return f"{tool_id}({', '.join(parts)})"
+
+
+def _first_sentence(description):
+    if not isinstance(description, str) or not description:
+        return ''
+    cut = len(description)
+    dot = description.find('. ')
+    if dot != -1:
+        cut = min(cut, dot + 1)
+    newline = description.find('\n')
+    if newline != -1:
+        cut = min(cut, newline)
+    return description[:cut]
+
+
+def _tool_line(spec):
+    line = f"  {_signature(spec)}  {spec.get('semantics', '')}"
+    sentence = _first_sentence(spec.get('description'))
+    if sentence:
+        line += f'  {sentence}'
+    return line
+
+
+def _tool_listing(label, specs):
+    ordered = sorted(specs, key=lambda spec: spec.get('tool_id', ''))
+    noun = 'tool' if len(ordered) == 1 else 'tools'
+    lines = [f'{label} ({len(ordered)} {noun})']
+    lines.extend(_tool_line(spec) for spec in ordered)
+    return '\n'.join(lines)
+
+
+def _tool_head(spec):
+    return f"{_signature(spec)}  {spec.get('semantics', '')}"
+
+
+class _Skill:
+    def __init__(self, skill, specs):
+        self._skill = skill
+        self._specs = specs
+        self._by_id = {spec.get('tool_id'): spec for spec in specs}
+
+    def __repr__(self):
+        return _tool_listing(self._skill, self._specs)
+
+    def __getattr__(self, name):
+        if name.startswith('_'):
+            raise AttributeError(name)
+        return _ToolPath(self, name)
+
+    def call(self, tool_id, *args, **kwargs):
+        if len(args) > 1:
+            raise TypeError('call() takes at most one positional argument besides the tool id')
+        if args and not isinstance(args[0], dict):
+            raise TypeError('the positional argument of call() must be a dict')
+        spec = self._by_id.get(tool_id)
+        if spec is None:
+            raise ToolError(code='FORGE_CODE_UNKNOWN_TOOL', message=f"{self._skill} has no tool '{tool_id}'")
+        arguments = {}
+        if args:
+            arguments.update(args[0])
+        arguments.update(kwargs)
+        encoded = _encode_value(arguments)
+        return _rpc('tool', {
+            'skill': self._skill,
+            'tool': tool_id,
+            'arguments': encoded,
+            'semantics': spec.get('semantics'),
+        })
+
+
+class _ToolPath:
+    def __init__(self, handle, path):
+        self._handle = handle
+        self._path = path
+
+    def __repr__(self):
+        spec = self._spec()
+        if spec is not None:
+            return _tool_head(spec)
+        prefix = self._path + '.'
+        specs = [item for item in self._handle._specs if item.get('tool_id', '').startswith(prefix)]
+        return _tool_listing(f'{self._handle._skill} {self._path}', specs)
+
+    def __getattr__(self, name):
+        if name.startswith('_'):
+            raise AttributeError(name)
+        return _ToolPath(self._handle, f'{self._path}.{name}')
+
+    def __call__(self, *args, **kwargs):
+        return self._handle.call(self._path, *args, **kwargs)
+
+    def _spec(self):
+        return self._handle._by_id.get(self._path)
+
+
+class _Forge:
+    def skills(self):
+        return _rpc('skills', {})
+
+    def skill(self, name):
+        specs = _rpc('tools', {'skill': name})
+        if not isinstance(specs, list):
+            specs = []
+        return _Skill(name, [spec for spec in specs if isinstance(spec, dict)])
+
+
+_FORGE = _Forge()
+
+
+def _print_tool_help(spec):
+    print(_tool_head(spec))
+    description = spec.get('description')
+    if isinstance(description, str) and description:
+        print(description)
+    parameters = _tool_parameters(spec)
+    if parameters is None:
+        return
+    schema, properties, required_names, names = parameters
+    for name in names:
+        prop = properties.get(name)
+        if not isinstance(prop, dict):
+            prop = {}
+        type_text = _type_text(prop, schema)
+        if name in required_names:
+            line = f'  {name} (required): {type_text}'
+        else:
+            line = f'  {name}: {type_text}'
+            if 'default' in prop:
+                line += f' = {repr(prop["default"])}'
+        description = prop.get('description')
+        if isinstance(description, str) and description:
+            line += f'  {description}'
+        print(line)
+
+
+def help(x):
+    """Print the tools of a handle or group, a tool's documentation, or an object's documentation."""
+    if isinstance(x, _ToolPath):
+        spec = x._spec()
+        if spec is not None:
+            _print_tool_help(spec)
+            return
+        print(repr(x))
+        return
+    if isinstance(x, _Skill):
+        print(repr(x))
+        return
+    print(pydoc.render_doc(x, renderer=pydoc.plaintext))
+
+
 def _main():
     for line in RX:
         try:
@@ -180,6 +534,13 @@ if sys.path:
 MODULE = types.ModuleType('__main__')
 sys.modules['__main__'] = MODULE
 NAMESPACE = MODULE.__dict__
+NAMESPACE.update({
+    'forge': _FORGE,
+    'ToolError': ToolError,
+    'OutcomeUnknown': OutcomeUnknown,
+    'ToolStopped': ToolStopped,
+    'help': help,
+})
 
 signal.signal(signal.SIGINT, _on_sigint)
 

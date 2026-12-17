@@ -85,11 +85,19 @@ interface OutputScanner {
   pending: Buffer
 }
 
+interface PendingCall {
+  readonly id: unknown
+  readonly controller: AbortController
+  readonly dispatch: Promise<KernelReply>
+  stopping: boolean
+}
+
 interface ActiveRun {
   readonly id: number
   readonly process: KernelProcess
   readonly resolve: (result: KernelRunResult) => void
   readonly variablesLost: boolean
+  readonly pendingCalls: Set<PendingCall>
   readonly execStartedAt: number
   started: boolean
   done: boolean
@@ -98,6 +106,8 @@ interface ActiveRun {
   stopReason?: 'aborted' | 'timeout'
   settled: boolean
   sigintSent: boolean
+  stopInitiated: boolean
+  killing: boolean
   outputChunks: Buffer[]
   images: ResultImage[]
   timeoutTimer?: NodeJS.Timeout
@@ -246,6 +256,7 @@ export class CodeKernel {
       process: proc,
       resolve: resolveRun,
       variablesLost,
+      pendingCalls: new Set(),
       execStartedAt: Date.now(),
       started: false,
       done: false,
@@ -253,6 +264,8 @@ export class CodeKernel {
       outputEnded: false,
       settled: false,
       sigintSent: false,
+      stopInitiated: false,
+      killing: false,
       outputChunks: [],
       images: [],
     }
@@ -432,8 +445,12 @@ export class CodeKernel {
     if (record.op === 'started' && record.id === run.id) {
       if (!run.started) {
         run.started = true
-        if (run.stopReason !== undefined && !run.sigintSent) this.sendSigint(run)
+        if (run.stopReason !== undefined) this.initiateStop(run)
       }
+      return
+    }
+    if (record.op === 'call') {
+      this.handleCall(run, record)
       return
     }
     if (record.op === 'done' && record.id === run.id) {
@@ -524,7 +541,7 @@ export class CodeKernel {
   }
 
   private finishDone(run: ActiveRun): void {
-    if (run.settled) return
+    if (run.settled || run.killing) return
     run.settled = true
     const output = this.takeOutput(run)
     this.releaseRun(run)
@@ -590,13 +607,128 @@ export class CodeKernel {
       clearTimeout(run.timeoutTimer)
       run.timeoutTimer = undefined
     }
-    if (run.started) this.sendSigint(run)
+    if (run.started) this.initiateStop(run)
+  }
+
+  private initiateStop(run: ActiveRun): void {
+    if (run.settled || run.stopInitiated) return
+    run.stopInitiated = true
+    const pending = [...run.pendingCalls]
+    if (pending.length === 0) {
+      this.sendSigint(run)
+      return
+    }
+    for (const call of pending) {
+      call.stopping = true
+      call.controller.abort()
+    }
+    void Promise.all(pending.map(call => call.dispatch)).then(() => {
+      if (run.settled) return
+      const proc = run.process
+      if (!proc.alive) return
+      for (const call of pending) {
+        run.pendingCalls.delete(call)
+        this.writeReply(proc, call.id, {
+          ok: false,
+          error: { kind: 'interrupted', message: 'the code was stopped' },
+        })
+      }
+      this.startGraceTimer(run)
+    })
+  }
+
+  private async abortPendingCalls(run: ActiveRun): Promise<void> {
+    const pending = [...run.pendingCalls]
+    for (const call of pending) {
+      call.stopping = true
+      call.controller.abort()
+    }
+    await Promise.all(pending.map(call => call.dispatch))
+    for (const call of pending) run.pendingCalls.delete(call)
+  }
+
+  private handleCall(run: ActiveRun, record: Record<string, unknown>): void {
+    const id = record.id
+    if (run.stopReason !== undefined && record.after_stop !== true) {
+      this.writeReply(run.process, id, {
+        ok: false,
+        error: { kind: 'interrupted', message: 'the code was stopped' },
+      })
+      return
+    }
+    const method = typeof record.method === 'string' ? record.method : ''
+    const rawParams = record.params
+    const params = typeof rawParams === 'object' && rawParams !== null && !Array.isArray(rawParams)
+      ? rawParams as Record<string, unknown>
+      : {}
+    const controller = new AbortController()
+    const pending: PendingCall = {
+      id,
+      controller,
+      dispatch: this.dispatchCall(method, params, controller.signal),
+      stopping: false,
+    }
+    run.pendingCalls.add(pending)
+    void pending.dispatch.then(reply => {
+      if (pending.stopping) return
+      run.pendingCalls.delete(pending)
+      if (!run.settled && run.process.alive) this.writeReply(run.process, pending.id, reply)
+    })
+  }
+
+  private async dispatchCall(
+    method: string,
+    params: Record<string, unknown>,
+    signal: AbortSignal,
+  ): Promise<KernelReply> {
+    try {
+      const reply = await this.dispatch(method, params, signal)
+      if (reply.ok) return reply
+      return { ok: false, error: this.withCallSource(reply.error, params) }
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error)
+      return {
+        ok: false,
+        error: this.withCallSource({ kind: 'failed', code: 'FORGE_INTERNAL', message }, params),
+      }
+    }
+  }
+
+  private withCallSource(error: KernelCallError, params: Record<string, unknown>): KernelCallError {
+    const skill = typeof error.skill === 'string'
+      ? error.skill
+      : typeof params.skill === 'string' ? params.skill : undefined
+    const tool = typeof error.tool === 'string'
+      ? error.tool
+      : typeof params.tool === 'string' ? params.tool : undefined
+    return {
+      ...error,
+      ...(skill === undefined ? {} : { skill }),
+      ...(tool === undefined ? {} : { tool }),
+    }
+  }
+
+  private writeReply(proc: KernelProcess, id: unknown, reply: KernelReply): void {
+    if (!proc.alive || proc.input.destroyed || proc.input.writableEnded) return
+    const message = reply.ok
+      ? { op: 'reply', id, ok: true, value: reply.value }
+      : { op: 'reply', id, ok: false, error: reply.error }
+    try {
+      proc.input.write(`${JSON.stringify(message)}\n`)
+    } catch {
+      // A write to a process that just exited is handled by its exit.
+    }
   }
 
   private sendSigint(run: ActiveRun): void {
     if (run.sigintSent || run.settled) return
     if (run.process.alive) run.process.child.kill('SIGINT')
     run.sigintSent = true
+    this.startGraceTimer(run)
+  }
+
+  private startGraceTimer(run: ActiveRun): void {
+    if (run.settled || run.graceTimer !== undefined) return
     run.graceTimer = setTimeout(() => {
       run.graceTimer = undefined
       this.handleGrace(run)
@@ -604,8 +736,12 @@ export class CodeKernel {
   }
 
   private handleGrace(run: ActiveRun): void {
-    if (run.settled || run.done || !run.process.alive) return
-    this.finishKilled(run)
+    if (run.settled || run.done || !run.process.alive || run.killing) return
+    run.killing = true
+    void this.abortPendingCalls(run).then(() => {
+      if (run.settled) return
+      this.finishKilled(run)
+    })
   }
 
   private handleExit(proc: KernelProcess, info: ExitInfo): void {
@@ -626,8 +762,10 @@ export class CodeKernel {
     if (this.proc === proc) this.proc = null
     this.lossPending = true
     const run = this.activeRun
-    if (run === null || run.process !== proc || run.settled) return
-    void proc.cleanupDone.then(() => {
+    if (run === null || run.process !== proc || run.settled || run.killing) return
+    void proc.cleanupDone.then(async () => {
+      if (run.settled) return
+      await this.abortPendingCalls(run)
       if (run.settled) return
       if (run.done) this.finishDone(run)
       else this.finishCrash(run, info)
