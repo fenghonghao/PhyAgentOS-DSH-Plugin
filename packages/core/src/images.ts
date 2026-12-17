@@ -37,3 +37,16 @@ export function extractImages<T>(value: T): { value: T; images: ResultImage[] } 
   const rest = visit(value, '') as T
   return { value: images.length === 0 ? value : rest, images }
 }
+
+/** Replace every image in a JSON value by a one-line summary such as `Image(image/png, 48213 bytes)`. */
+export function summarizeImages(value: unknown): unknown {
+  if (typeof value !== 'object' || value === null) return value
+  if (Array.isArray(value)) return value.map(summarizeImages)
+  const record = value as Record<string, unknown>
+  const contentType = record['content_type']
+  const data = record['data']
+  if (record['type'] === 'image' && typeof contentType === 'string' && typeof data === 'string') {
+    return `Image(${contentType}, ${Buffer.byteLength(data, 'base64')} bytes)`
+  }
+  return Object.fromEntries(Object.entries(record).map(([key, item]) => [key, summarizeImages(item)]))
+}

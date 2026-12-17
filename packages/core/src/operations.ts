@@ -4,6 +4,7 @@ import { parse as parseYaml } from 'yaml'
 
 import {
   bootstrapEnvironment,
+  ensureCodeVenv,
   mergeForgeRowConfig,
   type BootstrapComponent,
   type BootstrapOptions,
@@ -16,6 +17,14 @@ import { diagnoseSkill, type Diagnosis } from './doctor.js'
 import { checkEnvironment, type EnvironmentReport, type EnvironmentSkill } from './environment.js'
 import { EventLog } from './events.js'
 import { ForgeError } from './errors.js'
+import { summarizeImages } from './images.js'
+import {
+  CodeKernel,
+  type KernelCallError,
+  type KernelReply,
+  type KernelRunOptions,
+  type KernelRunResult,
+} from './kernel.js'
 import { packageSkill, type PackageSkillResult } from './package.js'
 import { installFromArchive, type LocalInstallResult } from './install.js'
 import { installSkill } from './install.js'
@@ -43,6 +52,13 @@ import {
   type GatewayTool,
   type WaitInvocationResult,
 } from './tool-client.js'
+import {
+  dispatchErrorOutcome,
+  errorText,
+  invocationOutcome,
+  queryOutcome,
+  type ToolOutcome,
+} from './tool-outcome.js'
 
 export interface ToolCallOptions {
   /** Wait for async (HTTP 202) Action/Session invocations over Gateway SSE until terminal. Defaults to true. */
@@ -53,6 +69,38 @@ export interface ToolCallOptions {
   readonly spec?: GatewayTool
   /** Passed to `invoke`. */
   readonly signal?: AbortSignal
+}
+
+/** One gateway tool call made from forge_code. Images in arguments and details are summarized. */
+export interface CodeCallRecord {
+  readonly skill: string
+  readonly tool: string
+  readonly arguments: unknown
+  readonly elapsedMs: number
+  /** `running`: started with start() and not finished when the code ended (task 8). */
+  readonly status: 'succeeded' | 'failed' | 'stopped' | 'unknown' | 'running'
+  readonly code?: string
+  readonly message?: string
+  readonly retryable?: boolean
+  readonly details?: unknown
+  readonly invocationId?: string
+  /** A cancellation was requested: the code was stopped, or it cancelled the call. */
+  readonly cancelRequested?: true
+  /** Started by an earlier run; this is its final result (task 8). */
+  readonly startedEarlier?: true
+}
+
+/** What one code run produced, including its tool calls. */
+export interface CodeRunResult extends KernelRunResult {
+  /** The tool calls of this run, in order. */
+  readonly calls: readonly CodeCallRecord[]
+}
+
+interface CodeSessionState {
+  readonly kernel: CodeKernel
+  queue: Promise<void>
+  calls: CodeCallRecord[] | undefined
+  readonly specs: Map<string, { readonly startedAt: string; readonly tools: Map<string, GatewayTool> }>
 }
 
 export interface ForgeOperationsOptions {
@@ -108,6 +156,7 @@ export class ForgeOperations {
   private readonly dora: string | undefined
   private readonly dora1: string | undefined
   private readonly zenohMulticast: boolean | undefined
+  private readonly codeSessions = new Map<string, CodeSessionState>()
   private loaded: Promise<void> | undefined
 
   constructor(options: ForgeOperationsOptions) {
@@ -752,6 +801,335 @@ export class ForgeOperations {
     const client = await this.clientFor(name)
     const [status, result] = await Promise.all([client.invocation(invocationId), client.result(invocationId)])
     return { status, result }
+  }
+
+  // ---- code --------------------------------------------------------------
+
+  /** Run Python in the persistent session of one conversation; its tool calls go to the gateways of running Forge 2 skills. */
+  codeRun(session: string, code: string, options: KernelRunOptions = {}): Promise<CodeRunResult> {
+    const state = this.codeState(session)
+    const result = state.queue.then(() => this.runCode(state, session, code, options))
+    state.queue = result.then(() => undefined, () => undefined)
+    return result
+  }
+
+  /** Interpreter of the sessions' virtual environment, created on first use. */
+  codePython(): Promise<string> {
+    return ensureCodeVenv({ home: this.paths.home })
+  }
+
+  /** End the session of one conversation, or every session when none is named. */
+  async codeDispose(session?: string): Promise<void> {
+    if (session !== undefined) {
+      const state = this.codeSessions.get(session)
+      if (state === undefined) return
+      this.codeSessions.delete(session)
+      await state.kernel.dispose()
+      return
+    }
+    const states = [...this.codeSessions.values()]
+    this.codeSessions.clear()
+    await Promise.all(states.map(state => state.kernel.dispose()))
+  }
+
+  private async runCode(
+    state: CodeSessionState,
+    session: string,
+    code: string,
+    options: KernelRunOptions,
+  ): Promise<CodeRunResult> {
+    state.calls = []
+    try {
+      const kernelResult = await state.kernel.run(code, { ...options, timeoutMs: options.timeoutMs ?? 300000 })
+      const calls = state.calls.map(call => ({ ...call }))
+      void this.events.append('code.run', {
+        session,
+        ok: kernelResult.ok,
+        elapsedMs: kernelResult.elapsedMs,
+        calls: calls.length,
+        failedCalls: calls.filter(call => call.status === 'failed' || call.status === 'stopped' || call.status === 'unknown').length,
+        images: kernelResult.images.length,
+        interrupted: kernelResult.interrupted ?? null,
+        ended: kernelResult.ended,
+        variablesLost: kernelResult.variablesLost,
+      })
+      return { ...kernelResult, calls }
+    } finally {
+      state.calls = undefined
+    }
+  }
+
+  private codeState(session: string): CodeSessionState {
+    const existing = this.codeSessions.get(session)
+    if (existing !== undefined) return existing
+    const directory = session.replace(/[^A-Za-z0-9_-]/g, '_')
+    let state: CodeSessionState
+    const kernel = new CodeKernel({
+      python: () => this.codePython(),
+      cwd: join(this.paths.runtime, 'code', directory),
+      dispatch: (method, params, signal) => this.dispatch(state, method, params, signal),
+    })
+    state = {
+      kernel,
+      queue: Promise.resolve(),
+      calls: undefined,
+      specs: new Map(),
+    }
+    this.codeSessions.set(session, state)
+    return state
+  }
+
+  private async dispatch(
+    state: CodeSessionState,
+    method: string,
+    params: Record<string, unknown>,
+    signal: AbortSignal,
+  ): Promise<KernelReply> {
+    if (method === 'skills') {
+      const listing = await this.list()
+      return {
+        ok: true,
+        value: listing.skills
+          .filter(skill => skill.runtime?.status === 'healthy' && skill.runtime.forgeVersion === '2')
+          .map(skill => skill.name),
+      }
+    }
+    if (method === 'tools') {
+      const skill = typeof params['skill'] === 'string' ? params['skill'] : ''
+      const checked = await this.codeSkillCheck(state, skill, false)
+      if ('failed' in checked) return this.codeReply(checked.failed, { skill })
+      try {
+        const tools = await this.gatewayTools(skill)
+        state.specs.set(skill, {
+          startedAt: checked.runtime.startedAt,
+          tools: new Map(tools.map(tool => [tool.toolId, tool])),
+        })
+        return {
+          ok: true,
+          value: tools.map(tool => {
+            const raw = (typeof tool.raw === 'object' && tool.raw !== null ? tool.raw : {}) as Record<string, unknown>
+            return {
+              tool_id: tool.toolId,
+              semantics: tool.semantics,
+              description: raw['description'],
+              input_schema: raw['input_schema'],
+            }
+          }),
+        }
+      } catch (error) {
+        return this.codeReply(dispatchErrorOutcome(error, 'query'), { skill })
+      }
+    }
+    if (method === 'tool') {
+      const skill = typeof params['skill'] === 'string' ? params['skill'] : ''
+      const tool = typeof params['tool'] === 'string' ? params['tool'] : ''
+      return this.dispatchTool(state, skill, tool, params, signal)
+    }
+    return this.codeReply(
+      { kind: 'failed', code: 'FORGE_INTERNAL', message: `unknown request ${method}`, retryable: false },
+      {},
+    )
+  }
+
+  private async dispatchTool(
+    state: CodeSessionState,
+    skill: string,
+    tool: string,
+    params: Record<string, unknown>,
+    signal: AbortSignal,
+  ): Promise<KernelReply> {
+    const rawArgs = params['arguments']
+    const args = (typeof rawArgs === 'object' && rawArgs !== null && !Array.isArray(rawArgs) ? rawArgs : {}) as Record<string, unknown>
+    const requestSemantics = typeof params['semantics'] === 'string' ? params['semantics'] : undefined
+    const startedAt = Date.now()
+    const checked = await this.codeSkillCheck(state, skill, true)
+    if ('failed' in checked) {
+      this.addCodeCall(state, this.codeCallRecord(skill, tool, args, startedAt, checked.failed))
+      return this.codeReply(checked.failed, { skill, tool })
+    }
+    const spec = state.specs.get(skill)?.tools.get(tool)
+    const semantics = spec !== undefined ? spec.semantics : requestSemantics
+    const called = await this.codeToolCall(skill, tool, args, spec, semantics, signal)
+    this.addCodeCall(state, this.codeCallRecord(skill, tool, args, startedAt, called.outcome, {
+      ...(called.invocationId === undefined ? {} : { invocationId: called.invocationId }),
+      cancelRequested: called.cancelRequested,
+    }))
+    return this.codeReply(called.outcome, {
+      skill,
+      tool,
+      ...(called.invocationId === undefined ? {} : { invocationId: called.invocationId }),
+    })
+  }
+
+  private codeToolCall(
+    skill: string,
+    tool: string,
+    args: Record<string, unknown>,
+    spec: GatewayTool | undefined,
+    semantics: string | undefined,
+    signal: AbortSignal,
+  ): Promise<{ readonly outcome: ToolOutcome; readonly invocationId?: string; readonly cancelRequested: boolean }> {
+    const query = semantics === 'query'
+    const invoke = async (): Promise<Record<string, unknown>> => query
+      ? this.toolCall(skill, tool, args, { wait: false, ...(spec === undefined ? {} : { spec }), signal })
+      : this.toolCall(skill, tool, args, { wait: false, ...(spec === undefined ? {} : { spec }) })
+    return invoke().then(
+      async dispatched => {
+        const invocationId = dispatched['invocationId']
+        const settled = await this.settleDispatched(skill, semantics, dispatched, signal)
+        return {
+          outcome: settled.outcome,
+          ...(typeof invocationId === 'string' ? { invocationId } : {}),
+          cancelRequested: settled.cancelRequested,
+        }
+      },
+      (error: unknown) => {
+        if (query && signal.aborted) {
+          return {
+            outcome: { kind: 'stopped', message: 'the query was abandoned because the code was stopped' },
+            cancelRequested: true,
+          } as const
+        }
+        return { outcome: dispatchErrorOutcome(error, semantics), cancelRequested: false } as const
+      },
+    )
+  }
+
+  private async settleDispatched(
+    skill: string,
+    semantics: string | undefined,
+    dispatched: Record<string, unknown>,
+    signal: AbortSignal,
+  ): Promise<{ readonly outcome: ToolOutcome; readonly cancelRequested: boolean }> {
+    const invocationId = dispatched['invocationId']
+    if (typeof invocationId === 'string') {
+      try {
+        const waited = await this.invocationWait(skill, invocationId, 2_147_483_647, { signal, pollIntervalMs: 200 })
+        return { outcome: invocationOutcome(waited), cancelRequested: waited.cancelRequested === true }
+      } catch (error) {
+        return { outcome: { kind: 'unknown', message: errorText(error) }, cancelRequested: false }
+      }
+    }
+    if (semantics === 'query') return { outcome: queryOutcome(dispatched), cancelRequested: false }
+    const httpStatus = typeof dispatched['httpStatus'] === 'number' ? dispatched['httpStatus'] : undefined
+    return {
+      outcome: { kind: 'unknown', message: `the gateway answered without an invocation id (HTTP ${httpStatus})` },
+      cancelRequested: false,
+    }
+  }
+
+  private async codeSkillCheck(
+    state: CodeSessionState,
+    skill: string,
+    checkHandle: boolean,
+  ): Promise<{ readonly runtime: RuntimeState } | { readonly failed: ToolOutcome }> {
+    const runtime = await this.runtimeStatus(skill)
+    if (runtime === null || runtime.status !== 'healthy') {
+      return {
+        failed: {
+          kind: 'failed',
+          code: 'FORGE_RUNTIME_STALE',
+          message: `skill "${skill}" has no healthy runtime`,
+          retryable: false,
+        },
+      }
+    }
+    if (checkHandle) {
+      const stored = state.specs.get(skill)
+      if (stored !== undefined && stored.startedAt !== runtime.startedAt) {
+        return {
+          failed: {
+            kind: 'failed',
+            code: 'FORGE_CODE_STALE_HANDLE',
+            message: `skill "${skill}" was restarted after forge.skill(); call forge.skill("${skill}") again`,
+            retryable: false,
+          },
+        }
+      }
+    }
+    if (runtime.forgeVersion !== '2') {
+      return {
+        failed: {
+          kind: 'failed',
+          code: 'FORGE_CODE_FORGE_VERSION',
+          message: `forge_code works with Forge 2 skills; "${skill}" is Forge ${runtime.forgeVersion ?? '1'}. Use forge_tool_call for it.`,
+          retryable: false,
+        },
+      }
+    }
+    return { runtime }
+  }
+
+  private addCodeCall(state: CodeSessionState, record: CodeCallRecord): void {
+    state.calls?.push(record)
+  }
+
+  private codeCallRecord(
+    skill: string,
+    tool: string,
+    args: Record<string, unknown>,
+    startedAt: number,
+    outcome: ToolOutcome,
+    options: { readonly invocationId?: string; readonly cancelRequested?: boolean } = {},
+  ): CodeCallRecord {
+    const outcomeFields = outcome.kind === 'succeeded'
+      ? {}
+      : outcome.kind === 'failed'
+        ? {
+            ...(outcome.code === undefined ? {} : { code: outcome.code }),
+            message: outcome.message,
+            retryable: outcome.retryable,
+            ...(outcome.details === undefined ? {} : { details: summarizeImages(outcome.details) }),
+          }
+        : {
+            ...(outcome.kind === 'unknown' && outcome.code !== undefined ? { code: outcome.code } : {}),
+            message: outcome.message,
+          }
+    return {
+      skill,
+      tool,
+      arguments: summarizeImages(args),
+      elapsedMs: Date.now() - startedAt,
+      status: outcome.kind,
+      ...outcomeFields,
+      ...(options.invocationId === undefined ? {} : { invocationId: options.invocationId }),
+      ...(options.cancelRequested === true ? { cancelRequested: true as const } : {}),
+    }
+  }
+
+  private codeReply(
+    outcome: ToolOutcome,
+    source: { readonly skill?: string; readonly tool?: string; readonly invocationId?: string },
+  ): KernelReply {
+    if (outcome.kind === 'succeeded') return { ok: true, value: outcome.outputs }
+    const sourceFields = {
+      ...(source.skill === undefined ? {} : { skill: source.skill }),
+      ...(source.tool === undefined ? {} : { tool: source.tool }),
+      ...(source.invocationId === undefined ? {} : { invocationId: source.invocationId }),
+    }
+    if (outcome.kind === 'failed') {
+      const error: KernelCallError = {
+        kind: 'failed',
+        ...(outcome.code === undefined ? {} : { code: outcome.code }),
+        message: outcome.message,
+        retryable: outcome.retryable,
+        ...(outcome.details === undefined ? {} : { details: outcome.details }),
+        ...sourceFields,
+      }
+      return { ok: false, error }
+    }
+    if (outcome.kind === 'stopped') {
+      return { ok: false, error: { kind: 'stopped', message: outcome.message, ...sourceFields } }
+    }
+    return {
+      ok: false,
+      error: {
+        kind: 'unknown',
+        code: outcome.code ?? 'OUTCOME_UNKNOWN',
+        message: outcome.message,
+        ...sourceFields,
+      },
+    }
   }
 
   // ---- skill profile files ----------------------------------------------

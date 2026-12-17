@@ -24,7 +24,7 @@ export type {
   ForgeSkillEntry,
 } from './catalog.js'
 export { ForgeOperations } from './operations.js'
-export type { ForgeOperationsOptions, SkillSummaryRow, ToolCallOptions } from './operations.js'
+export type { CodeCallRecord, CodeRunResult, ForgeOperationsOptions, SkillSummaryRow, ToolCallOptions } from './operations.js'
 export { withLock } from './lock.js'
 export type { LockOptions } from './lock.js'
 export { exportPortableSkill } from './portable.js'
