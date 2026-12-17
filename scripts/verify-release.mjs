@@ -31,6 +31,8 @@ if (await exists(join(root, 'packages/skill/lib/client.js'))) {
   check(client.includes('window.__ModuleLoader__.load'), 'skill: client bundle must register via __ModuleLoader__.load')
   check(client.includes(skill.name), 'skill: client bundle id must equal the package name')
 }
+check(core.files?.includes('lib/**/*.py'), 'core: files must include lib/**/*.py')
+check(await exists(join(root, 'packages/core/lib/kernel.py')), 'core: lib/kernel.py is missing (run build)')
 
 check(typeof cli.bin?.forge === 'string', 'cli: bin.forge is required')
 check(typeof mcp.bin?.['forge-mcp'] === 'string', 'mcp: bin.forge-mcp is required')
@@ -60,6 +62,7 @@ if (await exists(dist)) {
       if (name === skill.name) {
         check(await exists(join(dist, name, 'lib/client.js')), 'dist: skill lib/client.js missing')
       }
+      if (name === core.name) check(await exists(join(dist, name, 'lib/kernel.py')), 'dist: core lib/kernel.py missing')
     }
   }
 }

@@ -69,6 +69,15 @@ export { ForgeError, ErrorCode } from './errors.js'
 export type { ErrorCodeValue } from './errors.js'
 export { extractImages } from './images.js'
 export type { ResultImage } from './images.js'
+export { CodeKernel } from './kernel.js'
+export type {
+  CodeKernelOptions,
+  KernelCallError,
+  KernelDispatch,
+  KernelReply,
+  KernelRunOptions,
+  KernelRunResult,
+} from './kernel.js'
 export { installSkill } from './install.js'
 export type { InstallOptions, InstallResult } from './install.js'
 export { MANIFEST_VERSION, modelsForProfile, parseManifest, toolsForProfile } from './manifest.js'
