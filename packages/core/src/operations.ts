@@ -40,6 +40,7 @@ import { SkillFileStore, type SkillTree } from './skill-files.js'
 import {
   DEFAULT_WAIT_TIMEOUT_MS,
   ForgeToolClient,
+  type GatewayTool,
   type WaitInvocationResult,
 } from './tool-client.js'
 
@@ -48,6 +49,10 @@ export interface ToolCallOptions {
   readonly wait?: boolean
   /** Client-side SSE wait budget in milliseconds (defaults to 120000). */
   readonly waitTimeoutMs?: number
+  /** Passed to `invoke`. */
+  readonly spec?: GatewayTool
+  /** Passed to `invoke`. */
+  readonly signal?: AbortSignal
 }
 
 export interface ForgeOperationsOptions {
@@ -669,7 +674,10 @@ export class ForgeOperations {
     options: ToolCallOptions = {},
   ): Promise<Record<string, unknown>> {
     const client = await this.clientFor(name)
-    const result = await client.invoke(toolId, args)
+    const result = await client.invoke(toolId, args, undefined, {
+      ...(options.spec === undefined ? {} : { spec: options.spec }),
+      ...(options.signal === undefined ? {} : { signal: options.signal }),
+    })
     void this.events.append('tool.call', { skill: name, tool: toolId, httpStatus: result.httpStatus, invocationId: result.invocationId ?? null })
     if (result.httpStatus === 202 && result.invocationId !== undefined && options.wait !== false) {
       const waitTimeoutMs = options.waitTimeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS
@@ -715,10 +723,18 @@ export class ForgeOperations {
     }
   }
 
-  async invocationWait(name: string, invocationId: string, timeoutMs?: number): Promise<WaitInvocationResult> {
+  /** Wait for an invocation to reach a terminal phase, passing abort and polling options through. */
+  async invocationWait(
+    name: string,
+    invocationId: string,
+    timeoutMs?: number,
+    options?: { readonly signal?: AbortSignal; readonly pollIntervalMs?: number },
+  ): Promise<WaitInvocationResult> {
     const client = await this.clientFor(name)
     const waited = await client.waitInvocation(invocationId, {
       ...(timeoutMs === undefined ? {} : { timeoutMs }),
+      ...(options?.signal === undefined ? {} : { signal: options.signal }),
+      ...(options?.pollIntervalMs === undefined ? {} : { pollIntervalMs: options.pollIntervalMs }),
     })
     void this.events.append('tool.wait', {
       skill: name,

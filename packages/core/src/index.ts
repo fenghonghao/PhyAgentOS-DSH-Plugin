@@ -126,6 +126,7 @@ export type {
   GatewayResult,
   GatewayTool,
   InvocationEvent,
+  InvokeOptions,
   WaitInvocationOptions,
   WaitInvocationResult,
 } from './tool-client.js'

@@ -53,6 +53,14 @@ export interface GatewayResult {
   readonly data: unknown
 }
 
+/** Options for invoking a tool. */
+export interface InvokeOptions {
+  /** The tool's spec when the caller already has it; the Gateway is then not asked for its tool list. */
+  readonly spec?: GatewayTool
+  /** Abort the request with this signal instead of the client's time limit; no `timeout_ms` is sent unless `timeoutMs` is given. */
+  readonly signal?: AbortSignal
+}
+
 /** One parsed Server-Sent Event frame from `GET /invocations/{id}/events`. */
 export interface InvocationEvent {
   readonly id?: string
@@ -67,6 +75,12 @@ export interface WaitInvocationOptions {
   readonly onEvent?: (event: InvocationEvent) => void
   readonly maxReconnects?: number
   readonly reconnectDelayMs?: number
+  /** Aborting it asks the Gateway to cancel the invocation and waits for the stop to be confirmed. */
+  readonly signal?: AbortSignal
+  /** The whole time allowed after the abort: cancel, stop, confirmation and the result read (default 5000). */
+  readonly cancelGraceMs?: number
+  /** When set, poll the status at this interval whenever the event stream stops before a terminal phase, until a terminal phase, the timeout or the signal. */
+  readonly pollIntervalMs?: number
 }
 
 /** Structured outcome of waiting for an invocation to reach a terminal phase. */
@@ -83,6 +97,8 @@ export interface WaitInvocationResult {
   readonly error?: unknown
   readonly eventsCount: number
   readonly lastEventId?: string
+  /** Present when the wait ended because the signal was aborted. */
+  readonly cancelRequested?: true
 }
 
 /**
@@ -125,8 +141,8 @@ export class ForgeToolClient {
   }
 
   /** Invoke a tool; queries route through their endpoint operation, actions through the tool id. */
-  async invoke(toolId: string, args: Record<string, unknown>, timeoutMs?: number): Promise<GatewayResult> {
-    const spec = await this.spec(toolId)
+  async invoke(toolId: string, args: Record<string, unknown>, timeoutMs?: number, options: InvokeOptions = {}): Promise<GatewayResult> {
+    const spec = options.spec ?? await this.spec(toolId)
     const isQuery = spec?.semantics === 'query' && spec.endpointId !== undefined && spec.operation !== undefined
     const path = isQuery
       ? `/tools/${encodeURIComponent(spec.endpointId!)}/${encodeURIComponent(spec.operation!)}:invoke`
@@ -137,10 +153,10 @@ export class ForgeToolClient {
     const body: Record<string, unknown> = { arguments: args }
     if (timeoutMs !== undefined) {
       body['timeout_ms'] = timeoutMs
-    } else if (isQuery) {
+    } else if (isQuery && options.signal === undefined) {
       body['timeout_ms'] = Math.min(this.timeoutMs, 20000)
     }
-    return this.request('POST', path, body)
+    return this.request('POST', path, body, options.signal === undefined ? {} : { signal: options.signal })
   }
 
   private async spec(toolId: string): Promise<GatewayTool | undefined> {
@@ -171,13 +187,29 @@ export class ForgeToolClient {
    * - Recovers cleanly from `410 Gone` (stale `Last-Event-ID`) via snapshot check.
    * - Degrades to a single read-only snapshot on legacy gateways without `/events`.
    * - Never retries or re-invokes the underlying physical action on timeout.
+   * - With `signal`, asks the Gateway to cancel the invocation and confirms its stop within `cancelGraceMs`.
+   * - With `pollIntervalMs`, polls the invocation status when the event stream stops before a terminal phase.
    */
   async waitInvocation(invocationId: string, options: WaitInvocationOptions = {}): Promise<WaitInvocationResult> {
     const timeoutMs = Math.max(1, options.timeoutMs ?? DEFAULT_WAIT_TIMEOUT_MS)
     const maxReconnects = Math.max(0, options.maxReconnects ?? 5)
     const reconnectDelayMs = Math.max(0, options.reconnectDelayMs ?? 150)
+    const pollIntervalMs = options.pollIntervalMs === undefined ? undefined : Math.max(1, options.pollIntervalMs)
     const deadline = Date.now() + timeoutMs
     const eventsPath = `/invocations/${encodeURIComponent(invocationId)}/events`
+    const statusPath = `/invocations/${encodeURIComponent(invocationId)}`
+
+    const aborted = (): boolean => options.signal?.aborted === true
+    const waitSignal = (): AbortSignal => {
+      const timeout = AbortSignal.timeout(Math.max(1, deadline - Date.now()))
+      return options.signal === undefined ? timeout : AbortSignal.any([timeout, options.signal])
+    }
+    const readStatus = async (): Promise<unknown> => {
+      if (options.signal === undefined && pollIntervalMs === undefined) {
+        return this.invocation(invocationId)
+      }
+      return (await this.request('GET', statusPath, undefined, { signal: waitSignal() })).data
+    }
 
     let lastEventId: string | undefined
     let eventsCount = 0
@@ -186,7 +218,7 @@ export class ForgeToolClient {
     let timedOut = false
     let terminalSeen = false
 
-    while (Date.now() < deadline && !terminalSeen) {
+    while (Date.now() < deadline && !terminalSeen && !aborted()) {
       const remaining = Math.max(1, deadline - Date.now())
       const headers: Record<string, string> = {
         accept: 'text/event-stream',
@@ -201,18 +233,22 @@ export class ForgeToolClient {
         response = await fetch(`${this.gatewayUrl}${eventsPath}`, {
           method: 'GET',
           headers,
-          signal: AbortSignal.timeout(remaining),
+          signal: options.signal === undefined
+            ? AbortSignal.timeout(remaining)
+            : AbortSignal.any([AbortSignal.timeout(remaining), options.signal]),
         })
       } catch (error) {
+        if (aborted()) break
         if (isAbortOrTimeout(error) || Date.now() >= deadline) {
           timedOut = true
           break
         }
         reconnects += 1
         if (reconnects > maxReconnects || Date.now() >= deadline) {
+          if (pollIntervalMs !== undefined) break
           throw new ForgeError('FORGE_GATEWAY_UNREACHABLE', `GET ${eventsPath}: ${(error as Error).message}`)
         }
-        await sleep(Math.min(reconnectDelayMs, Math.max(0, deadline - Date.now())))
+        await sleep(Math.min(reconnectDelayMs, Math.max(0, deadline - Date.now())), options.signal)
         continue
       }
 
@@ -220,28 +256,40 @@ export class ForgeToolClient {
         // Retained event window moved past our Last-Event-ID: drop cursor and inspect snapshot.
         await response.body?.cancel().catch(() => undefined)
         lastEventId = undefined
-        const snap = await this.invocation(invocationId)
+        let snap: unknown
+        try {
+          snap = await readStatus()
+        } catch (error) {
+          if (aborted()) break
+          if (pollIntervalMs !== undefined) break
+          throw error
+        }
+        if (aborted()) break
         if (TERMINAL_INVOCATION_PHASES.has(extractPhase(snap))) {
           terminalSeen = true
           break
         }
+        if (pollIntervalMs !== undefined) break
         reconnects += 1
         if (reconnects > maxReconnects) break
-        await sleep(Math.min(reconnectDelayMs, Math.max(0, deadline - Date.now())))
+        await sleep(Math.min(reconnectDelayMs, Math.max(0, deadline - Date.now())), options.signal)
         continue
       }
 
       if (response.status === 404 || response.status === 405 || response.status === 501) {
         // Either invocation does not exist (confirmed by invocation() below) or legacy gateway lacks /events.
         await response.body?.cancel().catch(() => undefined)
+        if (pollIntervalMs !== undefined) break
         return this.finalizeWait(invocationId, { sawSse: false, timedOut: false, eventsCount, lastEventId })
       }
 
       if (!response.ok) {
         const text = await response.text().catch(() => '')
+        if (aborted()) break
+        if (pollIntervalMs !== undefined) break
         if ((response.status === 502 || response.status === 503) && reconnects < maxReconnects && Date.now() < deadline) {
           reconnects += 1
-          await sleep(Math.min(reconnectDelayMs, Math.max(0, deadline - Date.now())))
+          await sleep(Math.min(reconnectDelayMs, Math.max(0, deadline - Date.now())), options.signal)
           continue
         }
         throw new ForgeError('FORGE_GATEWAY_UNREACHABLE', `GET ${eventsPath}: HTTP ${response.status} ${text.slice(0, 300)}`)
@@ -250,6 +298,7 @@ export class ForgeToolClient {
       const contentType = response.headers.get('content-type') ?? ''
       if (!contentType.toLowerCase().includes('text/event-stream') || response.body === null) {
         await response.body?.cancel().catch(() => undefined)
+        if (pollIntervalMs !== undefined) break
         return this.finalizeWait(invocationId, { sawSse: false, timedOut: false, eventsCount, lastEventId })
       }
 
@@ -299,15 +348,17 @@ export class ForgeToolClient {
         }
       } catch (error) {
         await reader.cancel().catch(() => undefined)
+        if (aborted()) break
         if (isAbortOrTimeout(error) || Date.now() >= deadline) {
           timedOut = true
           break
         }
         reconnects += 1
         if (reconnects > maxReconnects || Date.now() >= deadline) {
+          if (pollIntervalMs !== undefined) break
           throw new ForgeError('FORGE_GATEWAY_UNREACHABLE', `GET ${eventsPath}: ${(error as Error).message}`)
         }
-        await sleep(Math.min(reconnectDelayMs, Math.max(0, deadline - Date.now())))
+        await sleep(Math.min(reconnectDelayMs, Math.max(0, deadline - Date.now())), options.signal)
         continue
       } finally {
         reader.releaseLock()
@@ -318,18 +369,48 @@ export class ForgeToolClient {
       if (streamClosedCleanly) {
         // Gateway closes the SSE stream immediately after flushing a terminal snapshot.
         // Confirm via snapshot; if still non-terminal (e.g. proxy idle drop), reconnect with Last-Event-ID.
-        const snap = await this.invocation(invocationId)
+        let snap: unknown
+        try {
+          snap = await readStatus()
+        } catch (error) {
+          if (aborted()) break
+          if (pollIntervalMs !== undefined) break
+          throw error
+        }
+        if (aborted()) break
         if (TERMINAL_INVOCATION_PHASES.has(extractPhase(snap))) {
           terminalSeen = true
           break
         }
+        if (pollIntervalMs !== undefined) break
         reconnects += 1
         if (reconnects > maxReconnects || Date.now() >= deadline) {
           if (Date.now() >= deadline) timedOut = true
           break
         }
-        await sleep(Math.min(reconnectDelayMs, Math.max(0, deadline - Date.now())))
+        await sleep(Math.min(reconnectDelayMs, Math.max(0, deadline - Date.now())), options.signal)
       }
+    }
+
+    if (pollIntervalMs !== undefined && !terminalSeen && !aborted()) {
+      while (Date.now() < deadline && !terminalSeen && !aborted()) {
+        try {
+          const status = (await this.request('GET', statusPath, undefined, { signal: waitSignal() })).data
+          if (TERMINAL_INVOCATION_PHASES.has(extractPhase(status))) {
+            terminalSeen = true
+            break
+          }
+        } catch (error) {
+          if (aborted()) break
+          if (error instanceof GatewayRequestError && error.httpStatus !== undefined && error.httpStatus >= 400 && error.httpStatus < 500) break
+        }
+        if (aborted() || Date.now() >= deadline) break
+        await sleep(Math.min(pollIntervalMs, Math.max(0, deadline - Date.now())), options.signal)
+      }
+    }
+
+    if (aborted() && !terminalSeen) {
+      return this.cancelledWait(invocationId, options, { sawSse, eventsCount, lastEventId })
     }
 
     if (!terminalSeen && Date.now() >= deadline) {
@@ -344,14 +425,97 @@ export class ForgeToolClient {
     meta: { sawSse: boolean; timedOut: boolean; eventsCount: number; lastEventId?: string },
   ): Promise<WaitInvocationResult> {
     const status = await this.invocation(invocationId)
-    const phase = extractPhase(status)
-    const terminal = TERMINAL_INVOCATION_PHASES.has(phase)
     let result: unknown = null
     try {
       result = await this.result(invocationId)
     } catch {
       result = null
     }
+    return this.waitResult(invocationId, status, result, meta)
+  }
+
+  private async cancelledWait(
+    invocationId: string,
+    options: WaitInvocationOptions,
+    meta: { sawSse: boolean; eventsCount: number; lastEventId?: string },
+  ): Promise<WaitInvocationResult> {
+    const graceDeadline = Date.now() + Math.max(0, options.cancelGraceMs ?? 5000)
+    const statusPath = `/invocations/${encodeURIComponent(invocationId)}`
+    const resultPath = `${statusPath}/result`
+    const remaining = (): number => Math.max(0, graceDeadline - Date.now())
+    const stopSignal = (): AbortSignal => AbortSignal.timeout(Math.max(1, remaining()))
+
+    let cancelStatus: unknown
+    if (remaining() > 0) {
+      try {
+        const response = await this.request('POST', `${statusPath}/cancel`, {}, { signal: stopSignal() })
+        const payload = response.data as { data?: { cancel_status?: unknown } } | undefined
+        cancelStatus = payload?.data?.cancel_status
+      } catch {
+        // Any failed request during the grace period is ignored.
+      }
+    }
+    if (cancelStatus === 'unsupported' && remaining() > 0) {
+      try {
+        await this.request('POST', `${statusPath}/stop`, {}, { signal: stopSignal() })
+      } catch {
+        // Any failed request during the grace period is ignored.
+      }
+    }
+
+    let lastStatus: unknown
+    let terminalSeen = false
+    while (!terminalSeen && remaining() > 0) {
+      try {
+        const response = await this.request('GET', statusPath, undefined, { signal: stopSignal() })
+        lastStatus = response.data
+        if (TERMINAL_INVOCATION_PHASES.has(extractPhase(lastStatus))) {
+          terminalSeen = true
+          break
+        }
+      } catch {
+        // A failed status read keeps the last known status and the polling going.
+      }
+      if (remaining() <= 0) break
+      await sleep(Math.min(100, remaining()))
+    }
+
+    let result: unknown = null
+    const phase = extractPhase(lastStatus)
+    if (lastStatus !== undefined && TERMINAL_INVOCATION_PHASES.has(phase) && phase !== 'cancelled' && phase !== 'stopped' && remaining() > 0) {
+      try {
+        const response = await this.request('GET', resultPath, undefined, { signal: stopSignal() })
+        result = response.data
+      } catch {
+        result = null
+      }
+    }
+
+    return this.waitResult(invocationId, lastStatus, result, {
+      sawSse: meta.sawSse,
+      timedOut: false,
+      eventsCount: meta.eventsCount,
+      ...(meta.lastEventId === undefined ? {} : { lastEventId: meta.lastEventId }),
+      cancelRequested: true,
+      statusObserved: lastStatus !== undefined,
+    })
+  }
+
+  private waitResult(
+    invocationId: string,
+    status: unknown,
+    result: unknown,
+    meta: {
+      sawSse: boolean
+      timedOut: boolean
+      eventsCount: number
+      lastEventId?: string
+      cancelRequested?: true
+      statusObserved?: boolean
+    },
+  ): WaitInvocationResult {
+    const phase = extractPhase(status)
+    const terminal = meta.statusObserved !== false && TERMINAL_INVOCATION_PHASES.has(phase)
     const { outputs, error } = extractOutputsAndError(status, result)
     const ok = terminal && phase === 'completed' && error === undefined
     return {
@@ -367,6 +531,7 @@ export class ForgeToolClient {
       ...(error === undefined ? {} : { error }),
       eventsCount: meta.eventsCount,
       ...(meta.lastEventId === undefined ? {} : { lastEventId: meta.lastEventId }),
+      ...(meta.cancelRequested === true ? { cancelRequested: true as const } : {}),
     }
   }
 
@@ -380,19 +545,30 @@ export class ForgeToolClient {
     return this.request('POST', `/invocations/${encodeURIComponent(invocationId)}/stop`, {})
   }
 
-  private async request(method: string, path: string, body?: unknown): Promise<GatewayResult> {
+  private async request(
+    method: string,
+    path: string,
+    body?: unknown,
+    options: { readonly timeoutMs?: number; readonly signal?: AbortSignal } = {},
+  ): Promise<GatewayResult> {
+    const signal = options.signal ?? AbortSignal.timeout(options.timeoutMs ?? this.timeoutMs)
     let response: Response
     try {
       response = await fetch(`${this.gatewayUrl}${path}`, {
         method,
         headers: body === undefined ? { accept: 'application/json' } : { 'content-type': 'application/json', accept: 'application/json' },
         body: body === undefined ? undefined : JSON.stringify(body),
-        signal: AbortSignal.timeout(this.timeoutMs),
+        signal,
       })
     } catch (error) {
       throw new GatewayRequestError(`${path}: ${(error as Error).message}`)
     }
-    const text = await response.text()
+    let text: string
+    try {
+      text = await response.text()
+    } catch (error) {
+      throw new GatewayRequestError(`${path}: ${(error as Error).message}`)
+    }
     let payload: unknown = text
     try {
       payload = text.length === 0 ? undefined : JSON.parse(text)
@@ -546,7 +722,24 @@ function isAbortOrTimeout(error: unknown): boolean {
   return error.name === 'TimeoutError' || error.name === 'AbortError'
 }
 
-function sleep(ms: number): Promise<void> {
+function sleep(ms: number, signal?: AbortSignal): Promise<void> {
   if (ms <= 0) return Promise.resolve()
-  return new Promise(resolve => setTimeout(resolve, ms))
+  return new Promise(resolve => {
+    let settled = false
+    let timer: ReturnType<typeof setTimeout>
+    const done = (): void => {
+      if (settled) return
+      settled = true
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', done)
+      resolve()
+    }
+    timer = setTimeout(done, ms)
+    if (signal === undefined) return
+    if (signal.aborted) {
+      done()
+      return
+    }
+    signal.addEventListener('abort', done, { once: true })
+  })
 }
