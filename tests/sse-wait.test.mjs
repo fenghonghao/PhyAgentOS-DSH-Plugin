@@ -427,6 +427,7 @@ test('DSH plugin and MCP server expose forge_invocation_wait and SSE wait params
   const ctx = {
     logger: { info: () => undefined, warn: () => undefined },
     effect: fn => { const dispose = fn(); return typeof dispose === 'function' ? dispose : () => undefined },
+    on: () => () => undefined,
     inject: (_keys, callback) => callback(ctx),
     skills: {
       registerProvider: () => () => undefined,

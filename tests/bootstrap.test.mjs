@@ -231,6 +231,7 @@ test('DSH plugin registers environment setup, config and model tools plus bootst
   const ctx = {
     logger: { info: () => undefined, warn: () => undefined },
     effect: fn => { const dispose = fn(); return typeof dispose === 'function' ? dispose : () => undefined },
+    on: () => () => undefined,
     inject: (_keys, callback) => callback(ctx),
     skills: {
       registerProvider: () => () => undefined,

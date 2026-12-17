@@ -1,6 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis'
 import { defineTool } from '@deepseek-ai/dsh-tools'
 import { ForgeError, type ForgeOperations } from '@x-era/forge-core'
+import { registerCodeTool } from './code.js'
 import { imageOutput, storeImages } from './images.js'
 
 const objectOutput = {
@@ -786,5 +787,7 @@ export function registerForgeTools(ctx: Context, deps: ForgeToolDeps): Array<() 
         }
       },
     })),
+
+    registerCodeTool(ctx, ops),
   ]
 }
