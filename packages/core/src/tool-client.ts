@@ -1,5 +1,21 @@
 import { ForgeError } from './errors.js'
 
+/** The error object a Gateway sent with a refusal. */
+export interface GatewayErrorBody {
+  readonly code?: string
+  readonly message?: string
+  readonly retryable?: boolean
+  readonly details?: unknown
+}
+
+/** A Gateway request that failed. `httpStatus` is absent when no response arrived; `body` is the Gateway's own error object, when it sent one. */
+export class GatewayRequestError extends ForgeError {
+  /** `request` is `"<METHOD> <path>"`, given when a response arrived. */
+  constructor(message: string, readonly httpStatus?: number, readonly body?: GatewayErrorBody, readonly request?: string) {
+    super('FORGE_GATEWAY_UNREACHABLE', message)
+  }
+}
+
 /** Terminal phases defined by the Forge Gateway Action/Session state machine. */
 export const TERMINAL_INVOCATION_PHASES = new Set<string>([
   'completed',
@@ -374,7 +390,7 @@ export class ForgeToolClient {
         signal: AbortSignal.timeout(this.timeoutMs),
       })
     } catch (error) {
-      throw new ForgeError('FORGE_GATEWAY_UNREACHABLE', `${path}: ${(error as Error).message}`)
+      throw new GatewayRequestError(`${path}: ${(error as Error).message}`)
     }
     const text = await response.text()
     let payload: unknown = text
@@ -395,7 +411,12 @@ export class ForgeToolClient {
       const message = typeof record['message'] === 'string'
         ? record['message']
         : (typeof record['msg'] === 'string' ? record['msg'] : text.slice(0, 300))
-      throw new ForgeError('FORGE_GATEWAY_UNREACHABLE', `${method} ${path}: HTTP ${response.status} ${message}`)
+      throw new GatewayRequestError(
+        `${method} ${path}: HTTP ${response.status} ${message}`,
+        response.status,
+        gatewayErrorBody(payload),
+        `${method} ${path}`,
+      )
     }
     return {
       ok: record['ok'] !== false,
@@ -449,6 +470,19 @@ function parseSseFrame(frame: string): InvocationEvent | null {
     data,
     ...(sequence === undefined ? {} : { sequence }),
   }
+}
+
+function gatewayErrorBody(payload: unknown): GatewayErrorBody | undefined {
+  if (typeof payload !== 'object' || payload === null) return undefined
+  const error = (payload as Record<string, unknown>)['error']
+  if (typeof error !== 'object' || error === null) return undefined
+  const record = error as Record<string, unknown>
+  const body: { code?: string; message?: string; retryable?: boolean; details?: unknown } = {}
+  if (typeof record['code'] === 'string') body.code = record['code']
+  if (typeof record['message'] === 'string') body.message = record['message']
+  if (typeof record['retryable'] === 'boolean') body.retryable = record['retryable']
+  if (record['details'] !== undefined) body.details = record['details']
+  return body
 }
 
 function parseSequence(id: string | undefined, data: unknown): number | undefined {

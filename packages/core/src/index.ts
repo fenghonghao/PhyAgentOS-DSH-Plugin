@@ -118,12 +118,16 @@ export type { LocalDora1DaemonDetector, LocalDora1DaemonInfo } from './zenoh.js'
 export {
   DEFAULT_WAIT_TIMEOUT_MS,
   ForgeToolClient,
+  GatewayRequestError,
   TERMINAL_INVOCATION_PHASES,
 } from './tool-client.js'
 export type {
+  GatewayErrorBody,
   GatewayResult,
   GatewayTool,
   InvocationEvent,
   WaitInvocationOptions,
   WaitInvocationResult,
 } from './tool-client.js'
+export { dispatchErrorOutcome, invocationOutcome, queryOutcome } from './tool-outcome.js'
+export type { ToolOutcome } from './tool-outcome.js'
