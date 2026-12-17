@@ -2,6 +2,7 @@ export {
   bootstrapEnvironment,
   DEFAULT_DORA1_VERSION,
   DEFAULT_DORA_VERSION,
+  ensureCodeVenv,
   mergeForgeRowConfig,
 } from './bootstrap.js'
 export type {
@@ -12,6 +13,7 @@ export type {
   BootstrapResult,
   BootstrapStep,
   BootstrapStepStatus,
+  CodeVenvOptions,
 } from './bootstrap.js'
 export { ForgeCatalog } from './catalog.js'
 export type {
