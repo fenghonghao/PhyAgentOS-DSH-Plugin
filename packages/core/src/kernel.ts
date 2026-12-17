@@ -453,6 +453,14 @@ export class CodeKernel {
       this.handleCall(run, record)
       return
     }
+    if (record.op === 'image') {
+      run.images.push({
+        name: typeof record.name === 'string' ? record.name : '',
+        contentType: typeof record.content_type === 'string' ? record.content_type : '',
+        data: Buffer.from(typeof record.data === 'string' ? record.data : '', 'base64'),
+      })
+      return
+    }
     if (record.op === 'done' && record.id === run.id) {
       run.done = true
       run.error = typeof record.error === 'string' ? record.error : null

@@ -1,7 +1,9 @@
 """Persistent Python kernel process for forge_code, driven by one JSON message per line."""
 
 import ast
+import base64
 import ctypes
+import io
 import json
 import linecache
 import os
@@ -165,6 +167,170 @@ def _run_cell(message):
             pass
 
 
+IMAGE_CONTENT_TYPES = ('image/png', 'image/jpeg', 'image/webp', 'image/gif')
+
+
+class Image:
+    """An image returned by a tool or created in code."""
+
+    def __init__(self, content_type, data, name='image', meta=None):
+        self.content_type = content_type
+        self.data = bytes(data)
+        self.name = name
+        self.meta = {} if meta is None else dict(meta)
+        self.shown = False
+
+    def __repr__(self):
+        state = 'shown' if self.shown else 'not shown'
+        return f'Image({self.content_type}, {len(self.data)} bytes, {state})'
+
+
+def _is_image_object(value):
+    return (
+        isinstance(value, dict)
+        and value.get('type') == 'image'
+        and isinstance(value.get('content_type'), str)
+        and isinstance(value.get('data'), str)
+    )
+
+
+def _images_from_value(value, prefix, path=''):
+    if isinstance(value, dict):
+        if _is_image_object(value):
+            name = f'{prefix} {path}' if prefix and path else (path or prefix)
+            meta = {}
+            for key, item in value.items():
+                if key in ('type', 'content_type', 'data'):
+                    continue
+                child = f'{path}.{key}' if path else key
+                meta[key] = _images_from_value(item, prefix, child)
+            data = base64.b64decode(value['data'])
+            return Image(value['content_type'], data, name=name, meta=meta)
+        result = {}
+        for key, item in value.items():
+            child = f'{path}.{key}' if path else key
+            result[key] = _images_from_value(item, prefix, child)
+        return result
+    if isinstance(value, list):
+        return [
+            _images_from_value(item, prefix, f'{path}[{index}]')
+            for index, item in enumerate(value)
+        ]
+    if isinstance(value, tuple):
+        return tuple(
+            _images_from_value(item, prefix, f'{path}[{index}]')
+            for index, item in enumerate(value)
+        )
+    return value
+
+
+def _image_content_type(data):
+    if data.startswith(b'\x89PNG\r\n\x1a\n'):
+        return 'image/png'
+    if data.startswith(b'\xff\xd8\xff'):
+        return 'image/jpeg'
+    if data.startswith(b'GIF87a') or data.startswith(b'GIF89a'):
+        return 'image/gif'
+    if len(data) >= 12 and data.startswith(b'RIFF') and data[8:12] == b'WEBP':
+        return 'image/webp'
+    raise ValueError('not a PNG, JPEG, WebP or GIF image')
+
+
+def _send_image(image, caption=None):
+    if image.content_type not in IMAGE_CONTENT_TYPES:
+        raise ValueError(f'unsupported image content type: {image.content_type}')
+    _send({
+        'op': 'image',
+        'name': caption if caption is not None else image.name,
+        'content_type': image.content_type,
+        'data': base64.b64encode(image.data).decode('ascii'),
+    })
+    image.shown = True
+
+
+def _show_images(value, caption=None):
+    if isinstance(value, Image):
+        _send_image(value, caption)
+        _show_images(value.meta, caption)
+        return
+    if isinstance(value, dict):
+        for item in value.values():
+            _show_images(item, caption)
+        return
+    if isinstance(value, (list, tuple)):
+        for item in value:
+            _show_images(item, caption)
+
+
+def _show_bytes(data, name, caption):
+    content_type = _image_content_type(data)
+    _send_image(Image(content_type, data, name=name), caption)
+
+
+def _float_to_uint8(array, numpy):
+    finite = numpy.isfinite(array)
+    pixel_values = numpy.zeros(array.shape, dtype=numpy.float64)
+    finite_values = array[finite]
+    if finite_values.size > 0:
+        low = finite_values.min()
+        high = finite_values.max()
+        if low >= 0 and high <= 1:
+            scaled = finite_values * 255.0
+        elif high == low:
+            scaled = numpy.zeros(finite_values.shape, dtype=numpy.float64)
+        else:
+            scaled = (finite_values - low) * (255.0 / (high - low))
+        pixel_values[finite] = scaled
+    pixel_values = numpy.clip(numpy.rint(pixel_values), 0, 255)
+    return pixel_values.astype(numpy.uint8)
+
+
+def show(x, caption=None):
+    """Hand over an image or every image in a value to the model."""
+    if isinstance(x, Image):
+        _show_images(x, caption)
+        return
+    if isinstance(x, (dict, list, tuple)):
+        _show_images(x, caption)
+        return
+    if isinstance(x, (str, os.PathLike)):
+        path = os.fsdecode(os.fspath(x))
+        with open(path, 'rb') as file:
+            data = file.read()
+        _show_bytes(data, os.path.basename(path), caption)
+        return
+    if isinstance(x, (bytes, bytearray, memoryview)):
+        _show_bytes(bytes(x), 'image', caption)
+        return
+    if callable(getattr(x, 'savefig', None)):
+        buffer = io.BytesIO()
+        x.savefig(buffer, format='png')
+        _show_bytes(buffer.getvalue(), 'image', caption)
+        return
+    if callable(getattr(x, 'save', None)) and hasattr(x, 'size'):
+        buffer = io.BytesIO()
+        x.save(buffer, format='PNG')
+        _show_bytes(buffer.getvalue(), 'image', caption)
+        return
+    if hasattr(x, '__array_interface__'):
+        try:
+            import numpy
+            from PIL import Image as PILImage
+        except ImportError:
+            raise TypeError('show() needs numpy and Pillow to encode an array: install numpy pillow')
+        array = numpy.asarray(x)
+        if array.dtype.kind == 'b':
+            array = numpy.where(array, 255, 0).astype(numpy.uint8)
+        elif array.dtype.kind == 'f':
+            array = _float_to_uint8(array, numpy)
+        picture = PILImage.fromarray(array)
+        buffer = io.BytesIO()
+        picture.save(buffer, format='PNG')
+        _show_bytes(buffer.getvalue(), 'image', caption)
+        return
+    raise TypeError('show() takes an Image, a tool result, an image file, image bytes, an array, a PIL image or a matplotlib figure')
+
+
 class ToolError(Exception):
     """A tool call that failed or was refused."""
 
@@ -203,13 +369,19 @@ class ToolStopped(ToolError):
 
 def _error_from_reply(error):
     kind = error.get('kind')
+    skill = error.get('skill')
+    tool = error.get('tool')
+    details = error.get('details')
+    if details is not None:
+        prefix = f'{skill} {tool}' if skill and tool else ''
+        details = _images_from_value(details, prefix, 'error')
     kwargs = {
         'message': error.get('message') or '',
         'code': error.get('code'),
         'retryable': bool(error.get('retryable', False)),
-        'details': error.get('details'),
-        'skill': error.get('skill'),
-        'tool': error.get('tool'),
+        'details': details,
+        'skill': skill,
+        'tool': tool,
         'invocation_id': error.get('invocationId'),
     }
     if kind == 'unknown':
@@ -243,7 +415,10 @@ def _rpc(method, params):
             if isinstance(reply, dict) and reply.get('op') == 'reply' and reply.get('id') == call_id:
                 break
         if reply.get('ok'):
-            return reply.get('value')
+            value = reply.get('value')
+            if method == 'tool':
+                value = _images_from_value(value, f'{params.get("skill", "")} {params.get("tool", "")}')
+            return value
         error = reply.get('error')
         if not isinstance(error, dict):
             error = {'message': 'the tool request failed'}
@@ -256,6 +431,15 @@ def _rpc(method, params):
 
 
 def _encode_value(value):
+    if isinstance(value, Image):
+        encoded = {
+            'type': 'image',
+            'content_type': value.content_type,
+            'data': base64.b64encode(value.data).decode('ascii'),
+        }
+        for key, item in value.meta.items():
+            encoded[key] = _encode_value(item)
+        return encoded
     if isinstance(value, dict):
         return {key: _encode_value(item) for key, item in value.items()}
     if isinstance(value, (list, tuple)):
@@ -537,6 +721,8 @@ sys.modules['__main__'] = MODULE
 NAMESPACE = MODULE.__dict__
 NAMESPACE.update({
     'forge': _FORGE,
+    'Image': Image,
+    'show': show,
     'ToolError': ToolError,
     'OutcomeUnknown': OutcomeUnknown,
     'ToolStopped': ToolStopped,
