@@ -296,6 +296,8 @@ Provider SPI:       query | start,cancel,status,result | start,stop,status,resul
 
 `content_type` 是 `image/jpeg`、`image/png`、`image/webp` 或 `image/gif`。图片以所在字段命名，例如 `outputs.top`，字段名要能说明拍的是什么。相机名、时间戳等可以作为别的字段放在同一个对象里。
 
+`forge_code` 里的代码调用同一批工具：工具收图片参数时用同一种形状；想让 `forge_code` 里的代码在失败时抛异常，就在协议层报失败（把状态写进 `outputs` 会作为数据返回给代码）；大数据写成文件、返回路径。
+
 ## 12. 与 PhyAgentOS 的差异
 
 | 项 | PhyAgentOS | 本 forge |

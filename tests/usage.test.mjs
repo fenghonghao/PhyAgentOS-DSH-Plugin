@@ -51,6 +51,13 @@ test('registers the forge-usage skill and the system prompt section', () => {
   assert.doesNotMatch(rules.text, /never forge_runtime_start/i)
   assert.match(rules.text, /Forge 1 and Forge 2.*forge_runtime_start/i)
   assert.match(rules.text, /PAOS_SKILL_ROOT/)
+  assert.match(skills[0].content, /forge_code/)
+  assert.match(tools.text, /forge_code/)
+  assert.match(rules.text, /Outside forge_code, a failed forge call/)
+  assert.match(rules.text, /Inside forge_code/)
+  assert.match(rules.text, /OutcomeUnknown/)
+  assert.match(rules.text, /KeyboardInterrupt/)
+  assert.match(skills[1].content, /forge_code/)
 })
 
 test('prompt flags can turn both off', () => {

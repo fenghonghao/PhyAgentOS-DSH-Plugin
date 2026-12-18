@@ -77,6 +77,7 @@ pnpm dsh web
 | 安装 skill | “安装 robot-control-sim 及其节点，并持续查询安装进度。” | `forge_skill_install`、`forge_install_status` |
 | 运行仿真 | “先检查 robot-control-sim 的 mujoco-piper profile，检查通过后启动。” | `forge_skill_doctor`、`forge_runtime_start` |
 | 查看机器人状态 | “调用运行中 robot-control-sim 的 sim.get_robot_info。” | `forge_tool_call` |
+| 写一段代码连续调用工具 | “写一段 Python 循环调用运行中 skill 的工具，根据每次结果决定下一步。” | `forge_code` |
 | 停止 skill | “停止 robot-control-sim 的运行时，并确认最终状态。” | `forge_runtime_stop`、`forge_runtime_status` |
 
 当前 registry 提供 `robot-control-sim` / `mujoco-piper`。实际运行前仍需查看当前版本的依赖和平台要求。

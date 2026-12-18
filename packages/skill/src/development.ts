@@ -235,6 +235,11 @@ content_type is image/jpeg, image/png, image/webp or image/gif. The image is nam
 outputs.top, so name the field after what it shows. Other fields, such as a camera name or a timestamp, may
 sit in the same object.
 
+forge_code: the model's Python calls these same tools. A failure at the protocol level (a ToolError with code
+and retryable) raises in the code; a status written into outputs is returned to the code as data. A tool that
+takes an image receives the same object shape it would return. A tool message is limited to 1 MiB by default,
+so write large data such as point clouds to a file and return its path.
+
 ## 6. Runtime startup order (this forge)
 
 1. read manifest, choose profile; 2. preflight (dora, binaries, assets, env, gateway port);

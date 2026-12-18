@@ -77,6 +77,7 @@ In DSH, ask for the operation directly:
 | Install | “Install robot-control-sim with its nodes and report installation progress.” | `forge_skill_install`, `forge_install_status` |
 | Start simulation | “Check robot-control-sim / mujoco-piper, then start it if preflight passes.” | `forge_skill_doctor`, `forge_runtime_start` |
 | Read robot state | “Call sim.get_robot_info on the running robot-control-sim skill.” | `forge_tool_call` |
+| Write a script that calls tools in a row | “Write Python that calls the running skill's tools in a loop and decides the next step from each result.” | `forge_code` |
 | Stop | “Stop the robot-control-sim runtime and confirm its state.” | `forge_runtime_stop`, `forge_runtime_status` |
 
 The registry currently provides `robot-control-sim` / `mujoco-piper`. Inspect its current requirements and platform support before starting it.
