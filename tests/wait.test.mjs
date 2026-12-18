@@ -75,6 +75,51 @@ test('an event stream that fails with HTTP 500 also falls back to polling', asyn
   assert.equal(waited.phase, 'completed')
 })
 
+test('a status read refused with HTTP 429 keeps the polling going, and a later abort still cancels', async t => {
+  const finished = await dispatchAndWait(t, { events: false, durationMs: 300, statusFirst: 429 }, { pollIntervalMs: 50, timeoutMs: 5000 })
+  assert.equal(finished.waited.phase, 'completed')
+
+  const { gateway, invocationId, waited } = await dispatchAndWait(t, { events: false, hang: true, statusFirst: 429 }, { pollIntervalMs: 50 }, 200)
+  assert.equal(waited.phase, 'cancelled')
+  assert.ok(gateway.seen.includes(`POST /invocations/${invocationId}/cancel`))
+})
+
+test('the reads after a terminal event end within the grace period once the signal is aborted', async t => {
+  const reading = Promise.withResolvers()
+  t.mock.method(globalThis, 'fetch', async (url, init) => {
+    const path = new URL(url).pathname
+    if (path.endsWith('/events')) {
+      return new Response('event: executor_completed\ndata: {"phase":"completed"}\n\n', { headers: { 'content-type': 'text/event-stream' } })
+    }
+    if (path.endsWith('/result')) {
+      reading.resolve()
+      await new Promise((resolve, reject) => {
+        const timer = setTimeout(resolve, 2000)
+        init.signal?.addEventListener('abort', () => {
+          clearTimeout(timer)
+          reject(init.signal.reason)
+        }, { once: true })
+      })
+      return Response.json({ ok: true, data: { status: 'available', result: { status: 'succeeded', outputs: {} } } })
+    }
+    return Response.json({ ok: true, data: { phase: 'completed' } })
+  })
+  const controller = new AbortController()
+  const waiting = new ForgeToolClient('http://gateway.invalid').waitInvocation('inv-1', {
+    signal: controller.signal,
+    timeoutMs: 5000,
+    cancelGraceMs: 100,
+    pollIntervalMs: 20,
+  })
+  await reading.promise
+  const abortedAt = Date.now()
+  controller.abort()
+  const waited = await waiting
+  assert.ok(Date.now() - abortedAt < 1000, `waited ${Date.now() - abortedAt} ms after the abort`)
+  assert.equal(waited.phase, 'completed')
+  assert.equal(waited.result, null)
+})
+
 test('polling still cancels when the signal is aborted', async t => {
   const { gateway, invocationId, waited } = await dispatchAndWait(t, { events: false, hang: true }, { pollIntervalMs: 50 }, 150)
 

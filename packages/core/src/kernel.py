@@ -662,27 +662,19 @@ class _Skill:
 
     def call(self, tool_id, *args, **kwargs):
         arguments = _merge_arguments('call', args, kwargs)
-        spec = self._by_id.get(tool_id)
-        if spec is None:
-            raise ToolError(code='FORGE_CODE_UNKNOWN_TOOL', message=f"{self._skill} has no tool '{tool_id}'")
         return _rpc('tool', {
             'skill': self._skill,
             'tool': tool_id,
             'arguments': _encode_value(arguments),
-            'semantics': spec.get('semantics'),
             'started_at': self._started_at,
         })
 
     def start(self, tool_id, *args, **kwargs):
         arguments = _merge_arguments('start', args, kwargs)
-        spec = self._by_id.get(tool_id)
-        if spec is None:
-            raise ToolError(code='FORGE_CODE_UNKNOWN_TOOL', message=f"{self._skill} has no tool '{tool_id}'")
         reply = _rpc('start', {
             'skill': self._skill,
             'tool': tool_id,
             'arguments': _encode_value(arguments),
-            'semantics': spec.get('semantics'),
             'started_at': self._started_at,
         })
         return Call(self._skill, tool_id, reply['call'], reply.get('invocation_id'))

@@ -57,6 +57,8 @@ import {
   errorText,
   invocationOutcome,
   queryOutcome,
+  receiptInvocationId,
+  receiptOutcome,
   type ToolOutcome,
 } from './tool-outcome.js'
 
@@ -1046,15 +1048,14 @@ export class ForgeOperations {
   ): Promise<KernelReply> {
     const rawArgs = params['arguments']
     const args = (typeof rawArgs === 'object' && rawArgs !== null && !Array.isArray(rawArgs) ? rawArgs : {}) as Record<string, unknown>
-    const requestSemantics = typeof params['semantics'] === 'string' ? params['semantics'] : undefined
     const startedAt = Date.now()
-    const checked = await this.codeSkillCheck(skill, handleStartedAtOf(params))
+    const checked = await this.codeCallCheck(state, skill, tool, params)
     if ('failed' in checked) {
       this.addCodeCall(state, this.codeCallRecord(skill, tool, args, startedAt, checked.failed))
       return this.codeReply(checked.failed, { skill, tool })
     }
-    const spec = state.specs.get(skill)?.get(tool)
-    const semantics = spec !== undefined ? spec.semantics : requestSemantics
+    const spec = checked.spec
+    const semantics = spec.semantics
     const token = {}
     const called = await this.codeToolCall(skill, tool, args, spec, semantics, signal)
     this.noteDisposedCall(state, token, skill, tool, called.invocationId, called.outcome, called.cancelRequested)
@@ -1078,15 +1079,14 @@ export class ForgeOperations {
   ): Promise<KernelReply> {
     const rawArgs = params['arguments']
     const args = (typeof rawArgs === 'object' && rawArgs !== null && !Array.isArray(rawArgs) ? rawArgs : {}) as Record<string, unknown>
-    const requestSemantics = typeof params['semantics'] === 'string' ? params['semantics'] : undefined
     const startedAt = Date.now()
-    const checked = await this.codeSkillCheck(skill, handleStartedAtOf(params))
+    const checked = await this.codeCallCheck(state, skill, tool, params)
     if ('failed' in checked) {
       this.addCodeCall(state, this.codeCallRecord(skill, tool, args, startedAt, checked.failed))
       return this.codeReply(checked.failed, { skill, tool })
     }
-    const spec = state.specs.get(skill)?.get(tool)
-    const semantics = spec !== undefined ? spec.semantics : requestSemantics
+    const spec = checked.spec
+    const semantics = spec.semantics
     const controller = new AbortController()
     if (semantics === 'query') {
       const aborted = requestSignal.aborted
@@ -1111,15 +1111,18 @@ export class ForgeOperations {
       return { ok: true, value: { call: call.id } }
     }
     let dispatched: Record<string, unknown>
+    let receipt: unknown
     try {
-      dispatched = await this.toolCall(skill, tool, args, {
-        wait: false,
-        ...(spec === undefined ? {} : { spec }),
-      })
+      dispatched = await this.toolCall(skill, tool, args, { wait: false, spec })
     } catch (error) {
-      const outcome = dispatchErrorOutcome(error, semantics)
-      this.addCodeCall(state, this.codeCallRecord(skill, tool, args, startedAt, outcome))
-      return this.codeReply(outcome, { skill, tool })
+      const receiptId = receiptInvocationId(error)
+      if (receiptId === undefined) {
+        const outcome = dispatchErrorOutcome(error, semantics)
+        this.addCodeCall(state, this.codeCallRecord(skill, tool, args, startedAt, outcome))
+        return this.codeReply(outcome, { skill, tool })
+      }
+      dispatched = { invocationId: receiptId }
+      receipt = error
     }
     const invocationId = dispatched['invocationId']
     if (typeof invocationId !== 'string') {
@@ -1139,7 +1142,7 @@ export class ForgeOperations {
         dispatched,
         controller.signal,
         aborted ? EARLY_CANCEL_GRACE_MS : undefined,
-      ),
+      ).then(settled => receipt === undefined ? settled : { ...settled, outcome: receiptOutcome(receipt, settled.outcome) }),
     )
     if (aborted) {
       this.requestCallCancel(call)
@@ -1194,16 +1197,12 @@ export class ForgeOperations {
   private startQueryCall(
     call: StartedCall,
     args: Record<string, unknown>,
-    spec: GatewayTool | undefined,
+    spec: GatewayTool,
     semantics: string | undefined,
     signal: AbortSignal,
     cancelGraceMs: number | undefined,
   ): Promise<{ readonly outcome: ToolOutcome; readonly cancelRequested: boolean }> {
-    return this.toolCall(call.skill, call.tool, args, {
-      wait: false,
-      ...(spec === undefined ? {} : { spec }),
-      signal,
-    }).then(
+    return this.toolCall(call.skill, call.tool, args, { wait: false, spec, signal }).then(
       async dispatched => {
         const invocationId = dispatched['invocationId']
         if (typeof invocationId === 'string') call.invocationId = invocationId
@@ -1371,14 +1370,14 @@ export class ForgeOperations {
     skill: string,
     tool: string,
     args: Record<string, unknown>,
-    spec: GatewayTool | undefined,
+    spec: GatewayTool,
     semantics: string | undefined,
     signal: AbortSignal,
   ): Promise<{ readonly outcome: ToolOutcome; readonly invocationId?: string; readonly cancelRequested: boolean }> {
     const query = semantics === 'query'
     const invoke = async (): Promise<Record<string, unknown>> => query
-      ? this.toolCall(skill, tool, args, { wait: false, ...(spec === undefined ? {} : { spec }), signal })
-      : this.toolCall(skill, tool, args, { wait: false, ...(spec === undefined ? {} : { spec }) })
+      ? this.toolCall(skill, tool, args, { wait: false, spec, signal })
+      : this.toolCall(skill, tool, args, { wait: false, spec })
     return invoke().then(
       async dispatched => {
         const invocationId = dispatched['invocationId']
@@ -1389,14 +1388,23 @@ export class ForgeOperations {
           cancelRequested: settled.cancelRequested,
         }
       },
-      (error: unknown) => {
+      async (error: unknown) => {
         if (query && signal.aborted) {
           return {
             outcome: { kind: 'stopped', message: 'the query was abandoned because the code was stopped' },
             cancelRequested: true,
           } as const
         }
-        return { outcome: dispatchErrorOutcome(error, semantics), cancelRequested: false } as const
+        const invocationId = query ? undefined : receiptInvocationId(error)
+        if (invocationId === undefined) {
+          return { outcome: dispatchErrorOutcome(error, semantics), cancelRequested: false } as const
+        }
+        const settled = await this.settleDispatched(skill, semantics, { invocationId }, signal)
+        return {
+          outcome: receiptOutcome(error, settled.outcome),
+          invocationId,
+          cancelRequested: settled.cancelRequested,
+        }
       },
     )
   }
@@ -1427,6 +1435,29 @@ export class ForgeOperations {
       outcome: { kind: 'unknown', message: `the gateway answered without an invocation id (HTTP ${httpStatus})` },
       cancelRequested: false,
     }
+  }
+
+  /** Check a call from code: its skill and handle, then the tool, which must be in the skill's latest listing. */
+  private async codeCallCheck(
+    state: CodeSessionState,
+    skill: string,
+    tool: string,
+    params: Record<string, unknown>,
+  ): Promise<{ readonly spec: GatewayTool } | { readonly failed: ToolOutcome }> {
+    const checked = await this.codeSkillCheck(skill, handleStartedAtOf(params))
+    if ('failed' in checked) return checked
+    const spec = state.specs.get(skill)?.get(tool)
+    if (spec === undefined) {
+      return {
+        failed: {
+          kind: 'failed',
+          code: 'FORGE_CODE_UNKNOWN_TOOL',
+          message: `${skill} has no tool '${tool}'`,
+          retryable: false,
+        },
+      }
+    }
+    return { spec }
   }
 
   /** Check that a skill can take calls from code; `handleStartedAt` is the start time its handle was made for. */

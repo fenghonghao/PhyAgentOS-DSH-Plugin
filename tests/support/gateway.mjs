@@ -12,7 +12,8 @@ const TERMINAL_EVENTS = {
 /**
  * A Gateway on a free local port, closed with the test.
  * `tools` maps a tool id of the form "<endpoint>.<operation>" to
- * { semantics, result?, http?, error?, hang?, durationMs?, acceptAfterMs?, acceptStatus?, noInvocationId?, cancel?, events?, statusAfterCancel?, resultAfterCancel?, stallAfterCancel? }.
+ * { semantics, result?, http?, error?, hang?, durationMs?, acceptAfterMs?, acceptStatus?, noInvocationId?, cancel?, events?, statusFirst?, statusAfterCancel?, resultAfterCancel?, stallAfterCancel? }.
+ * `statusFirst` is the HTTP status of the first status read of an invocation.
  * Returns { url, seen, bodies }: `seen` lists every request as "METHOD /path", in order;
  * `bodies` maps "METHOD /path" to the parsed JSON body of the last such request.
  */
@@ -282,6 +283,11 @@ export async function startGateway(t, tools) {
         return
       }
       const { config } = state
+      if (config.statusFirst !== undefined && !state.statusFirstSent) {
+        state.statusFirstSent = true
+        sendJson(res, config.statusFirst, { ok: false, message: 'status unavailable' })
+        return
+      }
       if (state.touchedByCancel) {
         if (config.stallAfterCancel) {
           stall(res)

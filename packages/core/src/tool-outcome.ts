@@ -65,12 +65,16 @@ export function invocationOutcome(waited: WaitInvocationResult): ToolOutcome {
   const id = waited.invocationId
   const statusData = asRecord(asRecord(waited.status)?.['data'])
   const resultData = asRecord(asRecord(waited.result)?.['data'])
-  let res = resultData?.['status'] === 'available' ? asRecord(resultData['result']) : undefined
-  if (res === undefined) {
-    res = asRecord(statusData?.['result'])
-  }
+  const statusResult = asRecord(statusData?.['result'])
+  const fetchedResult = resultData?.['status'] === 'available' ? asRecord(resultData['result']) : undefined
+  const res = fetchedResult ?? statusResult
 
-  const protocolError = outcomeUnknownError([statusData?.['error'], res?.['error']])
+  const protocolError = outcomeUnknownError([
+    statusData?.['error'],
+    statusResult?.['error'],
+    resultData?.['error'],
+    fetchedResult?.['error'],
+  ])
   if (protocolError !== undefined) {
     return unknownOutcome(protocolError.code, protocolError.message ?? `the outcome of invocation ${id} is unknown`)
   }
@@ -151,6 +155,26 @@ export function dispatchErrorOutcome(error: unknown, semantics: string | undefin
     return { kind: 'failed', code: 'FORGE_INTERNAL', message, retryable: false }
   }
   return unknownOutcome(undefined, message)
+}
+
+/**
+ * The invocation a failed dispatch response named, when the call may have been dispatched:
+ * any response but a refusal before dispatch. Such a call is followed to its end.
+ */
+export function receiptInvocationId(error: unknown): string | undefined {
+  if (!(error instanceof GatewayRequestError) || error.invocationId === undefined) return undefined
+  const code = readError(error.body).code
+  if (code !== undefined && REFUSAL_CODES.has(code)) return undefined
+  return error.invocationId
+}
+
+/** Outcome of a call followed through the invocation its failed dispatch named: an unknown outcome in that response wins. */
+export function receiptOutcome(error: unknown, followed: ToolOutcome): ToolOutcome {
+  const fields = readError(error instanceof GatewayRequestError ? error.body : undefined)
+  if (fields.code !== undefined && fields.code.includes('OUTCOME_UNKNOWN')) {
+    return unknownOutcome(fields.code, fields.message ?? errorText(error))
+  }
+  return followed
 }
 
 /** Words for a failed request that never include the response text: the Gateway's own message, or the request and its HTTP status. */

@@ -111,7 +111,6 @@ test('a tool id is an attribute path and keyword arguments are its arguments', a
   assert.deepEqual(h.toolCalls(), [{
     skill: 'dual-arm',
     tool: 'motion.move_pose',
-    semantics: 'action',
     started_at: 'test',
     arguments: { arm: 'left', xyz: [0.3, 0.1, 0.2] },
   }])
@@ -125,15 +124,6 @@ test('call() takes any tool id, and a dict for keys that are not Python names', 
   assert.deepEqual(h.toolCalls()[0].arguments, { from: 1, to: 2 })
 })
 
-test('a tool the skill does not have is refused without asking the gateway', async t => {
-  const h = host()
-  const { kernel } = await startKernel(t, h.dispatch)
-  const result = await kernel.run(`${ARM}arm.motion.fly()`)
-  assert.equal(result.ok, false)
-  assert.ok(result.error.includes("ToolError: FORGE_CODE_UNKNOWN_TOOL: dual-arm has no tool 'motion.fly'"))
-  assert.deepEqual(h.toolCalls(), [])
-})
-
 test('array-like arguments become lists; NaN and other values JSON cannot carry are errors of the cell', async t => {
   const h = host()
   const { kernel } = await startKernel(t, h.dispatch)
@@ -145,7 +135,6 @@ arm.motion.move_pose(arm="left", xyz=Array())`)
   assert.deepEqual(h.toolCalls(), [{
     skill: 'dual-arm',
     tool: 'motion.move_pose',
-    semantics: 'action',
     started_at: 'test',
     arguments: { arm: 'left', xyz: [1.5, 2.5] },
   }])

@@ -135,6 +135,29 @@ except ToolError as e:
   assert.equal(gateway.seen.includes('POST /tools/camera/look:invoke'), true)
 })
 
+test('a tool the skill does not have is refused without asking the gateway and listed in the call record', async t => {
+  const { operations, gateway } = await setupCode(t, {
+    'camera.look': { semantics: 'query', result: ok({ n: 1 }) },
+  })
+  const result = await operations.codeRun('s', `${ARM}try:
+  arm.camera.lok()
+except ToolError as e:
+  print(e.code)
+try:
+  arm.start("motion.fly")
+except ToolError as e:
+  print(e.code)`)
+  assert.equal(result.ok, true)
+  assert.equal(result.output, 'FORGE_CODE_UNKNOWN_TOOL\nFORGE_CODE_UNKNOWN_TOOL\n')
+  assert.deepEqual(result.calls.map(call => [call.tool, call.status, call.code]), [
+    ['camera.lok', 'failed', 'FORGE_CODE_UNKNOWN_TOOL'],
+    ['motion.fly', 'failed', 'FORGE_CODE_UNKNOWN_TOOL'],
+  ])
+  assert.equal(gateway.seen.some(entry => entry.includes(':invoke')), false)
+  const uncaught = await operations.codeRun('s', 'arm.motion.fly()')
+  assert.ok(uncaught.error.includes("ToolError: FORGE_CODE_UNKNOWN_TOOL: forge2-minimal has no tool 'motion.fly'"), uncaught.error)
+})
+
 test('a handle made before a restart stays stale after a new handle is made', async t => {
   const { operations, gateway, runtime } = await setupCode(t, {
     'camera.look': { semantics: 'query', result: ok({ n: 1 }) },

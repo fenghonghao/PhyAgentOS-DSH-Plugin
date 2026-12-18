@@ -10,8 +10,14 @@ export interface GatewayErrorBody {
 
 /** A Gateway request that failed. `httpStatus` is absent when no response arrived; `body` is the Gateway's own error object, when it sent one. */
 export class GatewayRequestError extends ForgeError {
-  /** `request` is `"<METHOD> <path>"`, given when a response arrived. */
-  constructor(message: string, readonly httpStatus?: number, readonly body?: GatewayErrorBody, readonly request?: string) {
+  /** `request` is `"<METHOD> <path>"`, given when a response arrived; `invocationId` is the invocation the response named, if any. */
+  constructor(
+    message: string,
+    readonly httpStatus?: number,
+    readonly body?: GatewayErrorBody,
+    readonly request?: string,
+    readonly invocationId?: string,
+  ) {
     super('FORGE_GATEWAY_UNREACHABLE', message)
   }
 }
@@ -280,7 +286,7 @@ export class ForgeToolClient {
         // Either invocation does not exist (confirmed by invocation() below) or legacy gateway lacks /events.
         await response.body?.cancel().catch(() => undefined)
         if (pollIntervalMs !== undefined) break
-        return this.finalizeWait(invocationId, { sawSse: false, timedOut: false, eventsCount, lastEventId })
+        return this.finalizeWait(invocationId, { sawSse: false, timedOut: false, eventsCount, lastEventId }, options)
       }
 
       if (!response.ok) {
@@ -299,7 +305,7 @@ export class ForgeToolClient {
       if (!contentType.toLowerCase().includes('text/event-stream') || response.body === null) {
         await response.body?.cancel().catch(() => undefined)
         if (pollIntervalMs !== undefined) break
-        return this.finalizeWait(invocationId, { sawSse: false, timedOut: false, eventsCount, lastEventId })
+        return this.finalizeWait(invocationId, { sawSse: false, timedOut: false, eventsCount, lastEventId }, options)
       }
 
       sawSse = true
@@ -402,7 +408,7 @@ export class ForgeToolClient {
           }
         } catch (error) {
           if (aborted()) break
-          if (error instanceof GatewayRequestError && error.httpStatus !== undefined && error.httpStatus >= 400 && error.httpStatus < 500) break
+          if (error instanceof GatewayRequestError && error.httpStatus === 404) break
         }
         if (aborted() || Date.now() >= deadline) break
         await sleep(Math.min(pollIntervalMs, Math.max(0, deadline - Date.now())), options.signal)
@@ -417,21 +423,41 @@ export class ForgeToolClient {
       timedOut = true
     }
 
-    return this.finalizeWait(invocationId, { sawSse, timedOut, eventsCount, lastEventId })
+    return this.finalizeWait(invocationId, { sawSse, timedOut, eventsCount, lastEventId }, options)
   }
 
+  /** Read the status and the result once. With `options.signal`, both reads end at most `cancelGraceMs` after it aborts. */
   private async finalizeWait(
     invocationId: string,
     meta: { sawSse: boolean; timedOut: boolean; eventsCount: number; lastEventId?: string },
+    options: WaitInvocationOptions = {},
   ): Promise<WaitInvocationResult> {
-    const status = await this.invocation(invocationId)
-    let result: unknown = null
-    try {
-      result = await this.result(invocationId)
-    } catch {
-      result = null
+    const signal = options.signal
+    if (signal === undefined) {
+      const status = await this.invocation(invocationId)
+      let result: unknown = null
+      try {
+        result = await this.result(invocationId)
+      } catch {
+        result = null
+      }
+      return this.waitResult(invocationId, status, result, meta)
     }
-    return this.waitResult(invocationId, status, result, meta)
+    const statusPath = `/invocations/${encodeURIComponent(invocationId)}`
+    const grace = graceAfter(signal, options.cancelGraceMs ?? 5000)
+    const readSignal = (): AbortSignal => AbortSignal.any([AbortSignal.timeout(this.timeoutMs), grace.signal])
+    try {
+      const status = (await this.request('GET', statusPath, undefined, { signal: readSignal() })).data
+      let result: unknown = null
+      try {
+        result = (await this.request('GET', `${statusPath}/result`, undefined, { signal: readSignal() })).data
+      } catch {
+        result = null
+      }
+      return this.waitResult(invocationId, status, result, meta)
+    } finally {
+      grace.dispose()
+    }
   }
 
   private async cancelledWait(
@@ -592,6 +618,7 @@ export class ForgeToolClient {
         response.status,
         gatewayErrorBody(payload),
         `${method} ${path}`,
+        typeof invocationId === 'string' && invocationId.length > 0 ? invocationId : undefined,
       )
     }
     return {
@@ -720,6 +747,24 @@ function extractOutputsAndError(status: unknown, result: unknown): { outputs: un
 function isAbortOrTimeout(error: unknown): boolean {
   if (!(error instanceof Error)) return false
   return error.name === 'TimeoutError' || error.name === 'AbortError'
+}
+
+/** A signal that aborts `graceMs` after `signal` does; `dispose` removes its listener and timer. */
+function graceAfter(signal: AbortSignal, graceMs: number): { readonly signal: AbortSignal; readonly dispose: () => void } {
+  const controller = new AbortController()
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const arm = (): void => {
+    timer = setTimeout(() => controller.abort(), Math.max(0, graceMs))
+  }
+  if (signal.aborted) arm()
+  else signal.addEventListener('abort', arm, { once: true })
+  return {
+    signal: controller.signal,
+    dispose: () => {
+      signal.removeEventListener('abort', arm)
+      if (timer !== undefined) clearTimeout(timer)
+    },
+  }
 }
 
 function sleep(ms: number, signal?: AbortSignal): Promise<void> {

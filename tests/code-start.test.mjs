@@ -168,6 +168,21 @@ except OutcomeUnknown:
   assert.equal(blind.output, 'unknown\nunknown\n')
 })
 
+test('a failed dispatch response that names an invocation is followed by a call and by start(), and a stop cancels it', async t => {
+  const { operations, gateway } = await setupCode(t, {
+    'odd.late': { semantics: 'action', acceptStatus: 503, durationMs: 100, result: ok({ n: 1 }) },
+    'odd.hang': { semantics: 'action', acceptStatus: 503, hang: true },
+  })
+  const done = await operations.codeRun('s', `${ARM}print(arm.odd.late(), arm.start("odd.late").wait())`)
+  assert.equal(done.ok, true)
+  assert.equal(done.output, "{'n': 1} {'n': 1}\n")
+  assert.deepEqual(done.calls.map(call => [call.status, call.invocationId]), [['succeeded', 'inv-1'], ['succeeded', 'inv-2']])
+  const stopped = await operations.codeRun('s', 'arm.odd.hang()', { timeoutMs: 300 })
+  assert.equal(stopped.interrupted, 'timeout')
+  assert.equal(gateway.seen.includes('POST /invocations/inv-3/cancel'), true)
+  assert.deepEqual(stopped.calls.map(call => [call.status, call.invocationId, call.cancelRequested]), [['stopped', 'inv-3', true]])
+})
+
 test('the end of a conversation logs actions whose stop was not confirmed, including ones accepted late', async t => {
   const { operations, gateway, home } = await setupCode(t, {
     'base.move': { semantics: 'action', hang: true, acceptAfterMs: 300, cancel: 'ignored' },

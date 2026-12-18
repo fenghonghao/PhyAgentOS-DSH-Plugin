@@ -10,6 +10,8 @@ import {
   errorText,
   invocationOutcome,
   queryOutcome,
+  receiptInvocationId,
+  receiptOutcome,
 } from '../packages/core/lib/index.js'
 
 const failure = { code: 'TARGET_NOT_FOUND', message: 'no cup', retryable: true, details: { seen: 0 } }
@@ -179,6 +181,32 @@ test('an invocation is judged by its phase and result status, never by its outpu
     })),
     { kind: 'unknown', code: 'OUTCOME_UNKNOWN', message: 'lost track' },
   )
+})
+
+test('OUTCOME_UNKNOWN in the status snapshot wins over a succeeded result read separately', () => {
+  assert.deepEqual(
+    invocationOutcome(waited({
+      status: {
+        ok: true,
+        data: { invocation_id: 'inv-1', phase: 'completed', result: { status: 'failed', error: { code: 'OUTCOME_UNKNOWN', message: 'lost track' } } },
+      },
+    })),
+    { kind: 'unknown', code: 'OUTCOME_UNKNOWN', message: 'lost track' },
+  )
+})
+
+test('a failed dispatch response that names an invocation is followed unless the gateway refused it before dispatch', () => {
+  const late = new GatewayRequestError('POST /x: HTTP 503 late', 503, undefined, 'POST /x', 'inv-9')
+  assert.equal(receiptInvocationId(late), 'inv-9')
+  const busy = new GatewayRequestError('POST /x: HTTP 503 busy', 503, { code: 'FORGE_TOOL_GATEWAY_BUSY', message: 'busy' }, 'POST /x', 'inv-9')
+  assert.equal(receiptInvocationId(busy), undefined)
+  assert.equal(receiptInvocationId(new GatewayRequestError('POST /x: HTTP 503', 503, undefined, 'POST /x')), undefined)
+  assert.equal(receiptInvocationId(new Error('boom')), undefined)
+
+  const succeeded = { kind: 'succeeded', outputs: { n: 1 } }
+  assert.deepEqual(receiptOutcome(late, succeeded), succeeded)
+  const unknown = new GatewayRequestError('POST /x: HTTP 500 lost', 500, { code: 'OUTCOME_UNKNOWN', message: 'lost track' }, 'POST /x', 'inv-9')
+  assert.deepEqual(receiptOutcome(unknown, succeeded), { kind: 'unknown', code: 'OUTCOME_UNKNOWN', message: 'lost track' })
 })
 
 test('a failed dispatch is unknown for an action unless the gateway refused it, and keeps the gateway error', () => {
