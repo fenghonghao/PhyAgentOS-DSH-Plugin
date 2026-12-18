@@ -97,7 +97,7 @@ left.wait()
 right.wait()                   # 两个动作同时执行
 ```
 
-- 工具失败时抛 `ToolError`（结果未知为 `OutcomeUnknown`，被别处停止为 `ToolStopped`），可以用 `try`/`except` 接住并换一种做法；出过问题的调用会在结果里附上调用记录，包括代码接住的失败。
+- 工具失败时抛 `ToolError`（结果未知为 `OutcomeUnknown`，没做完就停了为 `ToolStopped`：被 skill 或 Gateway 停下，或被取消，包括 `call.cancel()` 和点停止），可以用 `try`/`except` 接住并换一种做法；出过问题的调用会在结果里附上调用记录，包括代码接住的失败。
 - 点停止或超时（`timeout_ms`，默认 5 分钟）时代码收到 `KeyboardInterrupt`，还在执行的调用会被请求取消。停不住的调用用 `forge_runtime_stop`（`force`）或 `forge stop <skill> --force` 才能强制停下，这需要用户明确要求。
 - 工具返回的图片是 `Image` 对象，只有 `show(x)` 过的图片才会交给模型，工具返回的和代码自己生成的都一样；最后一行表达式只回显文字。
 - 会话运行在自己的虚拟环境里，可以用 pip 安装库：`subprocess.run([sys.executable, "-m", "pip", "install", "numpy"])`。

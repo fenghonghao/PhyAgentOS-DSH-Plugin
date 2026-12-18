@@ -364,7 +364,7 @@ class OutcomeUnknown(ToolError):
 
 
 class ToolStopped(ToolError):
-    """A tool call that stopped without the code asking it to."""
+    """A tool call that stopped before it finished: stopped by the skill or the Gateway, or cancelled."""
 
 
 def _error_from_reply(error):
@@ -646,9 +646,10 @@ class Call:
 
 
 class _Skill:
-    def __init__(self, skill, specs):
+    def __init__(self, skill, specs, started_at):
         self._skill = skill
         self._specs = specs
+        self._started_at = started_at
         self._by_id = {spec.get('tool_id'): spec for spec in specs}
 
     def __repr__(self):
@@ -669,6 +670,7 @@ class _Skill:
             'tool': tool_id,
             'arguments': _encode_value(arguments),
             'semantics': spec.get('semantics'),
+            'started_at': self._started_at,
         })
 
     def start(self, tool_id, *args, **kwargs):
@@ -681,6 +683,7 @@ class _Skill:
             'tool': tool_id,
             'arguments': _encode_value(arguments),
             'semantics': spec.get('semantics'),
+            'started_at': self._started_at,
         })
         return Call(self._skill, tool_id, reply['call'], reply.get('invocation_id'))
 
@@ -715,10 +718,13 @@ class _Forge:
         return _rpc('skills', {})
 
     def skill(self, name):
-        specs = _rpc('tools', {'skill': name})
+        listing = _rpc('tools', {'skill': name})
+        if not isinstance(listing, dict):
+            listing = {}
+        specs = listing.get('tools')
         if not isinstance(specs, list):
             specs = []
-        return _Skill(name, [spec for spec in specs if isinstance(spec, dict)])
+        return _Skill(name, [spec for spec in specs if isinstance(spec, dict)], listing.get('started_at'))
 
 
 _FORGE = _Forge()

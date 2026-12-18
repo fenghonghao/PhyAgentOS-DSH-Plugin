@@ -77,7 +77,7 @@ export interface CodeCallRecord {
   readonly tool: string
   readonly arguments: unknown
   readonly elapsedMs: number
-  /** `running`: started with start() and not finished when the code ended (task 8). */
+  /** `running`: started with start() and not finished when the code ended. */
   readonly status: 'succeeded' | 'failed' | 'stopped' | 'unknown' | 'running'
   readonly code?: string
   readonly message?: string
@@ -86,7 +86,7 @@ export interface CodeCallRecord {
   readonly invocationId?: string
   /** A cancellation was requested: the code was stopped, or it cancelled the call. */
   readonly cancelRequested?: true
-  /** Started by an earlier run; this is its final result (task 8). */
+  /** Started by an earlier run; this is its final result. */
   readonly startedEarlier?: true
 }
 
@@ -104,7 +104,8 @@ interface CodeSessionState {
   readonly started: Map<string, StartedCall>
   nextCall: number
   disposing?: Map<object, DisposedCall>
-  readonly specs: Map<string, { readonly startedAt: string; readonly tools: Map<string, GatewayTool> }>
+  /** The tools of each skill as of its latest forge.skill(). */
+  readonly specs: Map<string, Map<string, GatewayTool>>
 }
 
 interface StartedCall {
@@ -136,6 +137,12 @@ const MAX_TIMER_MS = 2147483647
 const START_CANCEL_WAIT_MS = 5000
 // Leave room for the final call record to settle within the start() stop wait.
 const EARLY_CANCEL_GRACE_MS = START_CANCEL_WAIT_MS - 500
+
+/** The runtime start time a code request's skill handle was made for. */
+function handleStartedAtOf(params: Record<string, unknown>): string | undefined {
+  const value = params['started_at']
+  return typeof value === 'string' ? value : undefined
+}
 
 async function waitFor(promise: Promise<unknown>, ms: number): Promise<boolean> {
   const delay = Math.min(MAX_TIMER_MS, Math.max(0, ms))
@@ -986,25 +993,25 @@ export class ForgeOperations {
     }
     if (method === 'tools') {
       const skill = typeof params['skill'] === 'string' ? params['skill'] : ''
-      const checked = await this.codeSkillCheck(state, skill, false)
+      const checked = await this.codeSkillCheck(skill)
       if ('failed' in checked) return this.codeReply(checked.failed, { skill })
       try {
         const tools = await this.gatewayTools(skill)
-        state.specs.set(skill, {
-          startedAt: checked.runtime.startedAt,
-          tools: new Map(tools.map(tool => [tool.toolId, tool])),
-        })
+        state.specs.set(skill, new Map(tools.map(tool => [tool.toolId, tool])))
         return {
           ok: true,
-          value: tools.map(tool => {
-            const raw = (typeof tool.raw === 'object' && tool.raw !== null ? tool.raw : {}) as Record<string, unknown>
-            return {
-              tool_id: tool.toolId,
-              semantics: tool.semantics,
-              description: raw['description'],
-              input_schema: raw['input_schema'],
-            }
-          }),
+          value: {
+            started_at: checked.runtime.startedAt,
+            tools: tools.map(tool => {
+              const raw = (typeof tool.raw === 'object' && tool.raw !== null ? tool.raw : {}) as Record<string, unknown>
+              return {
+                tool_id: tool.toolId,
+                semantics: tool.semantics,
+                description: raw['description'],
+                input_schema: raw['input_schema'],
+              }
+            }),
+          },
         }
       } catch (error) {
         return this.codeReply(dispatchErrorOutcome(error, 'query'), { skill })
@@ -1041,12 +1048,12 @@ export class ForgeOperations {
     const args = (typeof rawArgs === 'object' && rawArgs !== null && !Array.isArray(rawArgs) ? rawArgs : {}) as Record<string, unknown>
     const requestSemantics = typeof params['semantics'] === 'string' ? params['semantics'] : undefined
     const startedAt = Date.now()
-    const checked = await this.codeSkillCheck(state, skill, true)
+    const checked = await this.codeSkillCheck(skill, handleStartedAtOf(params))
     if ('failed' in checked) {
       this.addCodeCall(state, this.codeCallRecord(skill, tool, args, startedAt, checked.failed))
       return this.codeReply(checked.failed, { skill, tool })
     }
-    const spec = state.specs.get(skill)?.tools.get(tool)
+    const spec = state.specs.get(skill)?.get(tool)
     const semantics = spec !== undefined ? spec.semantics : requestSemantics
     const token = {}
     const called = await this.codeToolCall(skill, tool, args, spec, semantics, signal)
@@ -1073,12 +1080,12 @@ export class ForgeOperations {
     const args = (typeof rawArgs === 'object' && rawArgs !== null && !Array.isArray(rawArgs) ? rawArgs : {}) as Record<string, unknown>
     const requestSemantics = typeof params['semantics'] === 'string' ? params['semantics'] : undefined
     const startedAt = Date.now()
-    const checked = await this.codeSkillCheck(state, skill, true)
+    const checked = await this.codeSkillCheck(skill, handleStartedAtOf(params))
     if ('failed' in checked) {
       this.addCodeCall(state, this.codeCallRecord(skill, tool, args, startedAt, checked.failed))
       return this.codeReply(checked.failed, { skill, tool })
     }
-    const spec = state.specs.get(skill)?.tools.get(tool)
+    const spec = state.specs.get(skill)?.get(tool)
     const semantics = spec !== undefined ? spec.semantics : requestSemantics
     const controller = new AbortController()
     if (semantics === 'query') {
@@ -1422,10 +1429,10 @@ export class ForgeOperations {
     }
   }
 
+  /** Check that a skill can take calls from code; `handleStartedAt` is the start time its handle was made for. */
   private async codeSkillCheck(
-    state: CodeSessionState,
     skill: string,
-    checkHandle: boolean,
+    handleStartedAt?: string,
   ): Promise<{ readonly runtime: RuntimeState } | { readonly failed: ToolOutcome }> {
     const runtime = await this.runtimeStatus(skill)
     if (runtime === null || runtime.status !== 'healthy') {
@@ -1438,17 +1445,14 @@ export class ForgeOperations {
         },
       }
     }
-    if (checkHandle) {
-      const stored = state.specs.get(skill)
-      if (stored !== undefined && stored.startedAt !== runtime.startedAt) {
-        return {
-          failed: {
-            kind: 'failed',
-            code: 'FORGE_CODE_STALE_HANDLE',
-            message: `skill "${skill}" was restarted after forge.skill(); call forge.skill("${skill}") again`,
-            retryable: false,
-          },
-        }
+    if (handleStartedAt !== undefined && handleStartedAt !== runtime.startedAt) {
+      return {
+        failed: {
+          kind: 'failed',
+          code: 'FORGE_CODE_STALE_HANDLE',
+          message: `skill "${skill}" was restarted after forge.skill(); call forge.skill("${skill}") again`,
+          retryable: false,
+        },
       }
     }
     if (runtime.forgeVersion !== '2') {

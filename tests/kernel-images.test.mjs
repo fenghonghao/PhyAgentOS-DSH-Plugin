@@ -38,7 +38,7 @@ async function withCamera(t, outputs, replies = {}) {
   const sent = []
   const dispatch = async (method, params) => {
     if (method === 'skills') return { ok: true, value: ['dual-arm'] }
-    if (method === 'tools') return { ok: true, value: TOOLS }
+    if (method === 'tools') return { ok: true, value: { started_at: 'test', tools: TOOLS } }
     if (method === 'tool') {
       sent.push(params.arguments)
       const reply = replies[params.tool]

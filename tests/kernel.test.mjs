@@ -114,6 +114,36 @@ test('non-ASCII text and megabytes of output arrive whole', async t => {
   assert.equal(result.output.length, 5_000_006)
 })
 
+test('output written after a cell has ended comes with the next cell, apart from its own output', async t => {
+  const { kernel } = await startKernel(t)
+  const first = await kernel.run(`import sys, threading, time
+def late():
+    time.sleep(0.2)
+    print("late line")
+    raise RuntimeError("thread failed")
+threading.Thread(target=late).start()
+print("first")`)
+  assert.equal(first.output, 'first\n')
+  assert.equal(first.lateOutput, undefined)
+  await new Promise(resolve => setTimeout(resolve, 600))
+  const second = await kernel.run('print("second")')
+  assert.equal(second.output, 'second\n')
+  assert.match(second.lateOutput, /^late line\n/)
+  assert.match(second.lateOutput, /RuntimeError: thread failed/)
+  const third = await kernel.run('print("third")')
+  assert.equal(third.lateOutput, undefined)
+})
+
+test('output written after the last cell survives a reset and an empty run returns it', async t => {
+  const { kernel } = await startKernel(t)
+  await kernel.run(`import threading, time
+threading.Thread(target=lambda: (time.sleep(0.2), print("late line"))).start()`)
+  await new Promise(resolve => setTimeout(resolve, 600))
+  const reset = await kernel.run('', { reset: true })
+  assert.equal(reset.output, '')
+  assert.equal(reset.lateOutput, 'late line\n')
+})
+
 test('reset starts a new session and is not reported as a loss', async t => {
   const { kernel } = await startKernel(t)
   await kernel.run('z = 1')
@@ -168,7 +198,8 @@ test('the code can catch the KeyboardInterrupt of a stop and finish', async t =>
 })
 
 test('a session that ignores the interrupt is ended and the next run says the variables are gone', async t => {
-  const { kernel } = await startKernel(t, undefined, { graceMs: 300 })
+  const { kernel } = await startKernel(t)
+  kernel.graceMs = 300
   const killed = await kernel.run('import signal, time\nsignal.signal(signal.SIGINT, signal.SIG_IGN)\nwhile True:\n  time.sleep(0.01)', { timeoutMs: 200 })
   assert.equal(killed.ok, false)
   assert.equal(killed.ended, true)

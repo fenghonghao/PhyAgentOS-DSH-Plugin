@@ -51,7 +51,7 @@ function host(replies = {}) {
   const calls = []
   const dispatch = async (method, params, signal) => {
     if (method === 'skills') return { ok: true, value: ['dual-arm'] }
-    if (method === 'tools') return { ok: true, value: SPECS }
+    if (method === 'tools') return { ok: true, value: { started_at: 'test', tools: SPECS } }
     if (method === 'tool') {
       calls.push(params)
       const reply = replies[params.tool]
@@ -80,7 +80,7 @@ function failed(kind, code, message, more = {}) {
 function untilStopped(reply) {
   return (method, params, signal) => {
     if (method === 'skills') return Promise.resolve({ ok: true, value: ['dual-arm'] })
-    if (method === 'tools') return Promise.resolve({ ok: true, value: SPECS })
+    if (method === 'tools') return Promise.resolve({ ok: true, value: { started_at: 'test', tools: SPECS } })
     if (method !== 'tool') return Promise.reject(new Error(`unexpected method ${method}`))
     return new Promise(resolve => {
       const done = () => resolve(reply)
@@ -112,6 +112,7 @@ test('a tool id is an attribute path and keyword arguments are its arguments', a
     skill: 'dual-arm',
     tool: 'motion.move_pose',
     semantics: 'action',
+    started_at: 'test',
     arguments: { arm: 'left', xyz: [0.3, 0.1, 0.2] },
   }])
 })
@@ -145,6 +146,7 @@ arm.motion.move_pose(arm="left", xyz=Array())`)
     skill: 'dual-arm',
     tool: 'motion.move_pose',
     semantics: 'action',
+    started_at: 'test',
     arguments: { arm: 'left', xyz: [1.5, 2.5] },
   }])
   const badObject = await kernel.run('arm.motion.move_pose(arm=object())')
@@ -249,7 +251,7 @@ test('threads of the code call tools one at a time', async t => {
   let count = 0
   const dispatch = async (method, params) => {
     if (method === 'skills') return { ok: true, value: ['dual-arm'] }
-    if (method === 'tools') return { ok: true, value: SPECS }
+    if (method === 'tools') return { ok: true, value: { started_at: 'test', tools: SPECS } }
     if (method === 'tool') {
       inFlight += 1
       maxInFlight = Math.max(maxInFlight, inFlight)
@@ -280,7 +282,7 @@ test('the code is not over while a call started by one of its threads is running
   let finished = false
   const dispatch = async (method, params) => {
     if (method === 'skills') return { ok: true, value: ['dual-arm'] }
-    if (method === 'tools') return { ok: true, value: SPECS }
+    if (method === 'tools') return { ok: true, value: { started_at: 'test', tools: SPECS } }
     if (method === 'tool') {
       await delay(300)
       finished = true
@@ -302,7 +304,7 @@ test('a stop reaches the pending call, the code gets KeyboardInterrupt, and call
   const pick = untilStopped(failed('stopped', undefined, 'the action was stopped'))
   const dispatch = async (method, params, signal) => {
     if (method === 'skills') return { ok: true, value: ['dual-arm'] }
-    if (method === 'tools') return { ok: true, value: SPECS }
+    if (method === 'tools') return { ok: true, value: { started_at: 'test', tools: SPECS } }
     if (method === 'tool') {
       seen.push([params.tool, signal.aborted])
       if (params.tool === 'manipulation.pick') return pick(method, params, signal)
@@ -338,7 +340,7 @@ test('a stop while a thread of the code waits for a tool also interrupts the mai
   const pick = untilStopped(failed('stopped', undefined, 'the action was stopped'))
   const dispatch = async (method, params, signal) => {
     if (method === 'skills') return { ok: true, value: ['dual-arm'] }
-    if (method === 'tools') return { ok: true, value: SPECS }
+    if (method === 'tools') return { ok: true, value: { started_at: 'test', tools: SPECS } }
     if (method === 'tool') return pick(method, params, signal)
     throw new Error(`unexpected method ${method}`)
   }
@@ -371,7 +373,7 @@ test('a session that dies during a call has the call cancelled before the run re
   let finished = false
   const dispatch = async (method, params, signal) => {
     if (method === 'skills') return { ok: true, value: ['dual-arm'] }
-    if (method === 'tools') return { ok: true, value: SPECS }
+    if (method === 'tools') return { ok: true, value: { started_at: 'test', tools: SPECS } }
     if (method === 'tool') {
       await new Promise(resolve => {
         const onAbort = () => {
@@ -404,7 +406,7 @@ test('a session that dies while a large reply is being written to it does not ta
   const large = 'x'.repeat(64 * 1024 * 1024)
   const dispatch = async (method) => {
     if (method === 'skills') return { ok: true, value: ['dual-arm'] }
-    if (method === 'tools') return { ok: true, value: SPECS }
+    if (method === 'tools') return { ok: true, value: { started_at: 'test', tools: SPECS } }
     if (method === 'tool') return { ok: true, value: large }
     throw new Error(`unexpected method ${method}`)
   }
@@ -427,7 +429,7 @@ test('code that keeps calling tools after a stop is still ended after the grace 
   const pick = untilStopped(failed('stopped', undefined, 'the action was stopped'))
   const dispatch = async (method, params, signal) => {
     if (method === 'skills') return { ok: true, value: ['dual-arm'] }
-    if (method === 'tools') return { ok: true, value: SPECS }
+    if (method === 'tools') return { ok: true, value: { started_at: 'test', tools: SPECS } }
     if (method === 'tool') {
       if (params.tool === 'manipulation.pick') return pick(method, params, signal)
       await delay(20)
@@ -435,7 +437,8 @@ test('code that keeps calling tools after a stop is still ended after the grace 
     }
     throw new Error(`unexpected method ${method}`)
   }
-  const { kernel } = await startKernel(t, dispatch, { graceMs: 300 })
+  const { kernel } = await startKernel(t, dispatch)
+  kernel.graceMs = 300
   const result = await kernel.run(`${ARM}try:
   arm.manipulation.pick()
 finally:

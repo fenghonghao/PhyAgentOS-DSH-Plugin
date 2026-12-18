@@ -135,6 +135,17 @@ test('the text of a result: output, error, then one note per thing to know', () 
   )
 })
 
+test('output written after the previous code ended comes first, under its own heading', () => {
+  assert.equal(
+    formatCodeResult({ ...RESULT, lateOutput: 'late line\n' }),
+    '[written after the previous code ended]\nlate line\n[written by this code]\nhi',
+  )
+  assert.equal(
+    formatCodeResult({ ...RESULT, output: '', lateOutput: 'late line\n' }),
+    '[written after the previous code ended]\nlate line',
+  )
+})
+
 const CALLS = [
   {
     skill: 'dual-arm',

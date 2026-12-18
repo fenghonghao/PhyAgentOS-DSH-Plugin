@@ -135,6 +135,23 @@ except ToolError as e:
   assert.equal(gateway.seen.includes('POST /tools/camera/look:invoke'), true)
 })
 
+test('a handle made before a restart stays stale after a new handle is made', async t => {
+  const { operations, gateway, runtime } = await setupCode(t, {
+    'camera.look': { semantics: 'query', result: ok({ n: 1 }) },
+  })
+  await operations.codeRun('s', 'old = forge.skill("forge2-minimal")')
+  runtime.startedAt = '2026-12-18T00:00:00.000Z'
+  await operations.codeRun('s', 'new = forge.skill("forge2-minimal")')
+  const result = await operations.codeRun('s', `try:
+  old.camera.look()
+except ToolError as e:
+  print(e.code)
+print(new.camera.look())`)
+  assert.equal(result.ok, true)
+  assert.equal(result.output, "FORGE_CODE_STALE_HANDLE\n{'n': 1}\n")
+  assert.equal(gateway.seen.filter(entry => entry === 'POST /tools/camera/look:invoke').length, 1)
+})
+
 test('a skill stopped between two runs makes the old handle fail in a way the code can catch', async t => {
   const { operations, runtime } = await setupCode(t, {
     'camera.look': { semantics: 'query', result: ok({}) },

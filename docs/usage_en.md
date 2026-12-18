@@ -97,7 +97,7 @@ left.wait()
 right.wait()                   # both actions run at the same time
 ```
 
-- A failed tool raises `ToolError` (`OutcomeUnknown` when the result cannot be confirmed, `ToolStopped` when stopped elsewhere); catch it with `try`/`except` and take another approach. When a call had a problem, the result includes the call record, including failures the code caught.
+- A failed tool raises `ToolError` (`OutcomeUnknown` when the result cannot be confirmed, `ToolStopped` when the call stopped before it finished: stopped by the skill or the Gateway, or cancelled, including `call.cancel()` and a stop); catch it with `try`/`except` and take another approach. When a call had a problem, the result includes the call record, including failures the code caught.
 - When you stop the call or the time limit (`timeout_ms`, default 5 minutes) is reached, the code receives `KeyboardInterrupt` and running calls are asked to cancel. A call that cannot be confirmed as stopped needs `forge_runtime_stop` (`force`) or `forge stop <skill> --force`, which requires an explicit user instruction.
 - Images in tool results are `Image` objects; only images passed to `show(x)` are given to the model, whether a tool returned them or the code created them; a final expression echoes text only.
 - The session runs in its own virtual environment and can install packages with pip: `subprocess.run([sys.executable, "-m", "pip", "install", "numpy"])`.

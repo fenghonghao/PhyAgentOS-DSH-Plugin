@@ -42,7 +42,7 @@ export interface CodeKernelOptions {
   readonly python: string | (() => Promise<string>)
   /** Working directory of the process; created when missing. */
   readonly cwd: string
-  /** Used from task 4 on. */
+  /** Answers the requests of the running code: tool calls, tool listings and started calls. */
   readonly dispatch: KernelDispatch
   /**
    * Called when running code is told to stop (`ended` false), and when the process ends:
@@ -50,8 +50,6 @@ export interface CodeKernelOptions {
    * The run in progress returns, and a reset starts the new process, only after the promise settles.
    */
   readonly onStop?: (ended: boolean) => Promise<void>
-  /** How long stopped code may take to finish before the process is ended (default 5000). */
-  readonly graceMs?: number
 }
 
 /** Options for one run of code. */
@@ -66,6 +64,8 @@ export interface KernelRunResult {
   readonly ok: boolean
   /** Everything the process and its children wrote while the code ran, then the value of a final expression. */
   readonly output: string
+  /** What the process wrote after the previous code had ended and before this code began, such as the output of background threads; absent when there was none. */
+  readonly lateOutput?: string
   readonly error?: string
   /** The images the code handed over with show(), in order. */
   readonly images: readonly ResultImage[]
@@ -115,6 +115,8 @@ interface ActiveRun {
   stopInitiated: boolean
   killing: boolean
   outputChunks: Buffer[]
+  lateTaken: boolean
+  lateOutput?: string
   images: ResultImage[]
   timeoutTimer?: NodeJS.Timeout
   graceTimer?: NodeJS.Timeout
@@ -178,7 +180,8 @@ export class CodeKernel {
   private readonly cwd: string
   private readonly dispatch: KernelDispatch
   private readonly onStop: ((ended: boolean) => Promise<void>) | undefined
-  private readonly graceMs: number
+  /** How long stopped code may take to finish before the process is ended. */
+  private readonly graceMs = DEFAULT_GRACE_MS
   private queue: Promise<void> = Promise.resolve()
   private disposed = false
   private disposePromise?: Promise<void>
@@ -187,13 +190,14 @@ export class CodeKernel {
   private lossPending = false
   private nextExecId = 1
   private lastEndHook: Promise<void> = Promise.resolve()
+  /** Output written outside every run, kept for the next run's result. */
+  private lateChunks: Buffer[] = []
 
   constructor(options: CodeKernelOptions) {
     this.python = options.python
     this.cwd = options.cwd
     this.dispatch = options.dispatch
     this.onStop = options.onStop
-    this.graceMs = options.graceMs ?? DEFAULT_GRACE_MS
   }
 
   /** Run one cell in the session, queueing it behind earlier runs. */
@@ -251,9 +255,11 @@ export class CodeKernel {
     }
     if (this.disposed || options.signal?.aborted) return notRun()
     if (code.trim() === '') {
+      const lateOutput = this.takeLateText()
       return {
         ok: true,
         output: '',
+        ...(lateOutput === undefined ? {} : { lateOutput }),
         images: [],
         variablesLost,
         ended: false,
@@ -281,6 +287,7 @@ export class CodeKernel {
       stopInitiated: false,
       killing: false,
       outputChunks: [],
+      lateTaken: false,
       images: [],
     }
     proc.scanner = {
@@ -497,16 +504,26 @@ export class CodeKernel {
 
   private feedOutput(proc: KernelProcess, chunk: Buffer): void {
     const scanner = proc.scanner
-    if (scanner === null || scanner.phase === 'done') return
+    if (scanner === null || scanner.phase === 'done') {
+      this.lateChunks.push(chunk)
+      return
+    }
     const data = scanner.pending.length === 0 ? chunk : Buffer.concat([scanner.pending, chunk])
     scanner.pending = Buffer.alloc(0)
     if (scanner.phase === 'begin') {
       const index = data.indexOf(scanner.begin)
       if (index === -1) {
         const keep = scanner.begin.length - 1
-        scanner.pending = data.length > keep ? data.subarray(data.length - keep) : data
+        if (data.length > keep) {
+          this.lateChunks.push(data.subarray(0, data.length - keep))
+          scanner.pending = data.subarray(data.length - keep)
+        } else {
+          scanner.pending = data
+        }
         return
       }
+      if (index > 0) this.lateChunks.push(data.subarray(0, index))
+      this.takeLateOutput(scanner.run)
       const rest = data.subarray(index + scanner.begin.length)
       scanner.phase = 'collect'
       if (rest.length === 0) return
@@ -528,6 +545,8 @@ export class CodeKernel {
     scanner.phase = 'done'
     scanner.pending = Buffer.alloc(0)
     scanner.run.outputEnded = true
+    const rest = data.subarray(index + scanner.end.length)
+    if (rest.length > 0) this.lateChunks.push(rest)
     if (scanner.run.done && !scanner.run.settled) this.finishDone(scanner.run)
   }
 
@@ -536,9 +555,26 @@ export class CodeKernel {
     const scanner = proc.scanner
     if (scanner !== null && scanner.run === run) {
       if (scanner.phase === 'collect') run.outputChunks.push(scanner.pending)
+      if (scanner.phase === 'begin') this.lateChunks.push(scanner.pending)
       proc.scanner = null
     }
+    this.takeLateOutput(run)
     return Buffer.concat(run.outputChunks).toString('utf8')
+  }
+
+  /** Give a run the output written before it began, once. */
+  private takeLateOutput(run: ActiveRun): void {
+    if (run.lateTaken) return
+    run.lateTaken = true
+    const text = this.takeLateText()
+    if (text !== undefined) run.lateOutput = text
+  }
+
+  private takeLateText(): string | undefined {
+    if (this.lateChunks.length === 0) return undefined
+    const text = Buffer.concat(this.lateChunks).toString('utf8')
+    this.lateChunks = []
+    return text.length === 0 ? undefined : text
   }
 
   private releaseRun(run: ActiveRun): void {
@@ -600,6 +636,7 @@ export class CodeKernel {
     const result: KernelRunResult = {
       ok: run.error === null,
       output,
+      ...(run.lateOutput === undefined ? {} : { lateOutput: run.lateOutput }),
       ...(run.error === null ? {} : { error: run.error }),
       images: [...run.images],
       ...(run.stopReason === undefined ? {} : { interrupted: run.stopReason }),
@@ -619,6 +656,7 @@ export class CodeKernel {
     const result: KernelRunResult = {
       ok: false,
       output,
+      ...(run.lateOutput === undefined ? {} : { lateOutput: run.lateOutput }),
       error: `the Python session exited (${detail}); its variables are gone`,
       images: [...run.images],
       ...(run.stopReason === undefined ? {} : { interrupted: run.stopReason }),
@@ -641,6 +679,7 @@ export class CodeKernel {
     const result: KernelRunResult = {
       ok: false,
       output,
+      ...(run.lateOutput === undefined ? {} : { lateOutput: run.lateOutput }),
       error: NOT_STOPPED_ERROR,
       images: [...run.images],
       ...(run.stopReason === undefined ? {} : { interrupted: run.stopReason }),

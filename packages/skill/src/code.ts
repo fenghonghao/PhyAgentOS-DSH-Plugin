@@ -6,7 +6,7 @@ import { ForgeError, type CodeCallRecord, type CodeRunResult, type ForgeOperatio
 
 import { saveImages } from './images.js'
 
-export const CODE_TOOL_DESCRIPTION = 'Run Python in a persistent session that belongs to this conversation: variables, imports and functions stay between calls; other conversations have their own. The session calls the tools that running Forge 2 skills expose through their Gateway, the same tools as forge_tool_call; start a skill with forge_runtime_start first. forge.skills() lists the running skills; s = forge.skill(name) returns a handle; print(s) lists its tools; help(s.<tool_id>) shows one tool\'s parameters. s.<tool_id>(**arguments) or s.call(tool_id, **arguments) invokes a tool, waits until it has finished and returns its outputs unchanged, so check any status field the tool documents. s.start(tool_id, **arguments) returns a Call at once: start several to run them at the same time, then call.wait(timeout=None) for the outputs, call.cancel() to stop one, call.done() to check; a Call stays usable in later forge_code calls. Start a session tool that never ends by itself with start() and cancel it when done. A tool that fails raises ToolError (code, message, retryable, details, invocation_id); OutcomeUnknown (the result could not be confirmed) and ToolStopped (the action was stopped elsewhere) are subclasses. Catch them or let them end the code. When the user stops the call or the time limit is reached, the code receives KeyboardInterrupt and the running calls are cancelled. When the code fails or a tool call does not succeed, the result lists every tool call with its outcome, including errors the code caught. An image in tool outputs is an Image object: pass it to another tool, or call show(x) to see it. Only images passed to show(x) are returned, whether a tool produced them or the code did; a final expression echoes text only. The session has its own virtual environment: install a package with subprocess.run([sys.executable, "-m", "pip", "install", name]). Returns what the code wrote, the value of a final expression and any error. reset=true restarts this conversation\'s session, cancels its running calls and clears its variables. May move real hardware.'
+export const CODE_TOOL_DESCRIPTION = 'Run Python in a persistent session that belongs to this conversation: variables, imports and functions stay between calls; other conversations have their own. The session calls the tools that running Forge 2 skills expose through their Gateway, the same tools as forge_tool_call; start a skill with forge_runtime_start first. forge.skills() lists the running skills; s = forge.skill(name) returns a handle; print(s) lists its tools; help(s.<tool_id>) shows one tool\'s parameters. s.<tool_id>(**arguments) or s.call(tool_id, **arguments) invokes a tool, waits until it has finished and returns its outputs unchanged, so check any status field the tool documents. s.start(tool_id, **arguments) returns a Call at once: start several to run them at the same time, then call.wait(timeout=None) for the outputs, call.cancel() to stop one, call.done() to check; a Call stays usable in later forge_code calls. Start a session tool that never ends by itself with start() and cancel it when done. A tool that fails raises ToolError (code, message, retryable, details, invocation_id); OutcomeUnknown (the result could not be confirmed) and ToolStopped (the call stopped before it finished, whether the skill or the Gateway stopped it or it was cancelled, for example by call.cancel() or a stop) are subclasses. Catch them or let them end the code. When the user stops the call or the time limit is reached, the code receives KeyboardInterrupt and the running calls are cancelled. When the code fails or a tool call does not succeed, the result lists every tool call with its outcome, including errors the code caught. An image in tool outputs is an Image object: pass it to another tool, or call show(x) to see it. Only images passed to show(x) are returned, whether a tool produced them or the code did; a final expression echoes text only. The session has its own virtual environment: install a package with subprocess.run([sys.executable, "-m", "pip", "install", name]). Returns what the code wrote, the value of a final expression and any error; what background threads or processes wrote after an earlier call ended comes first, under its own heading. reset=true restarts this conversation\'s session, cancels its running calls and clears its variables. May move real hardware.'
 
 /** What forge_code returns to DSH: text for the model, an optional failure code and saved images. */
 interface CodeToolResult {
@@ -43,10 +43,20 @@ function needsCallRecord(result: CodeRunResult): boolean {
     || result.calls.some(call => call.status !== 'succeeded' || call.cancelRequested === true)
 }
 
-/** The text of a forge_code result: output, error, notes, the call record when it is needed, the images. */
+/** Text without its final newline. */
+function withoutFinalNewline(text: string): string {
+  return text.endsWith('\n') ? text.slice(0, -1) : text
+}
+
+/** The text of a forge_code result: earlier output, output, error, notes, the call record when it is needed, the images. */
 export function formatCodeResult(result: CodeRunResult, imageError?: string): string {
   const parts: string[] = []
-  const output = result.output.endsWith('\n') ? result.output.slice(0, -1) : result.output
+  const output = withoutFinalNewline(result.output)
+  const late = withoutFinalNewline(result.lateOutput ?? '')
+  if (late.length > 0) {
+    parts.push('[written after the previous code ended]', late)
+    if (output.length > 0) parts.push('[written by this code]')
+  }
   if (output.length > 0) parts.push(output)
   if (result.error !== undefined) parts.push(result.error)
   if (result.interrupted === 'timeout') parts.push('[stopped: the time limit was reached]')
