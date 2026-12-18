@@ -132,13 +132,19 @@ interface DisposedCall {
   readonly outcome: ToolOutcome
 }
 
+const MAX_TIMER_MS = 2147483647
+const START_CANCEL_WAIT_MS = 5000
+// Leave room for the final call record to settle within the start() stop wait.
+const EARLY_CANCEL_GRACE_MS = START_CANCEL_WAIT_MS - 500
+
 async function waitFor(promise: Promise<unknown>, ms: number): Promise<boolean> {
+  const delay = Math.min(MAX_TIMER_MS, Math.max(0, ms))
   let timer: NodeJS.Timeout | undefined
   try {
     return await Promise.race([
       promise.then(() => true),
       new Promise<boolean>(resolve => {
-        timer = setTimeout(() => resolve(false), ms)
+        timer = setTimeout(() => resolve(false), delay)
       }),
     ])
   } finally {
@@ -820,13 +826,14 @@ export class ForgeOperations {
     name: string,
     invocationId: string,
     timeoutMs?: number,
-    options?: { readonly signal?: AbortSignal; readonly pollIntervalMs?: number },
+    options?: { readonly signal?: AbortSignal; readonly pollIntervalMs?: number; readonly cancelGraceMs?: number },
   ): Promise<WaitInvocationResult> {
     const client = await this.clientFor(name)
     const waited = await client.waitInvocation(invocationId, {
       ...(timeoutMs === undefined ? {} : { timeoutMs }),
       ...(options?.signal === undefined ? {} : { signal: options.signal }),
       ...(options?.pollIntervalMs === undefined ? {} : { pollIntervalMs: options.pollIntervalMs }),
+      ...(options?.cancelGraceMs === undefined ? {} : { cancelGraceMs: options.cancelGraceMs }),
     })
     void this.events.append('tool.wait', {
       skill: name,
@@ -899,24 +906,42 @@ export class ForgeOperations {
     code: string,
     options: KernelRunOptions,
   ): Promise<CodeRunResult> {
-    state.calls = state.pending.splice(0)
+    const calls = state.pending.splice(0)
+    state.calls = calls
     try {
       const kernelResult = await state.kernel.run(code, { ...options, timeoutMs: options.timeoutMs ?? 300000 })
-      const calls = state.calls.map(call => ({ ...call }))
+      this.refreshRunningCalls(state, calls)
+      const records = calls.map(call => ({ ...call }))
       void this.events.append('code.run', {
         session,
         ok: kernelResult.ok,
         elapsedMs: kernelResult.elapsedMs,
-        calls: calls.length,
-        failedCalls: calls.filter(call => call.status === 'failed' || call.status === 'stopped' || call.status === 'unknown').length,
+        calls: records.length,
+        failedCalls: records.filter(call => call.status === 'failed' || call.status === 'stopped' || call.status === 'unknown').length,
         images: kernelResult.images.length,
         interrupted: kernelResult.interrupted ?? null,
         ended: kernelResult.ended,
         variablesLost: kernelResult.variablesLost,
       })
-      return { ...kernelResult, calls }
+      return { ...kernelResult, calls: records }
+    } catch (error) {
+      state.pending.unshift(...calls)
+      throw error
     } finally {
       state.calls = undefined
+    }
+  }
+
+  private refreshRunningCalls(state: CodeSessionState, calls: CodeCallRecord[]): void {
+    for (const call of state.started.values()) {
+      if (call.outcome !== undefined || call.status !== undefined) continue
+      const record = call.record
+      if (record === undefined) continue
+      const index = calls.indexOf(record)
+      if (index === -1) continue
+      const updated: CodeCallRecord = { ...record, elapsedMs: Date.now() - call.startedAt }
+      calls[index] = updated
+      call.record = updated
     }
   }
 
@@ -1057,17 +1082,24 @@ export class ForgeOperations {
     const semantics = spec !== undefined ? spec.semantics : requestSemantics
     const controller = new AbortController()
     if (semantics === 'query') {
+      const aborted = requestSignal.aborted
       const call = this.newStartedCall(state, skill, tool, semantics, args, startedAt, undefined, controller)
       this.registerStartedCall(state, call)
       call.settled = this.finishStartedCall(
         state,
         call,
-        this.startQueryCall(call, args, spec, semantics, controller.signal),
+        this.startQueryCall(
+          call,
+          args,
+          spec,
+          semantics,
+          controller.signal,
+          aborted ? EARLY_CANCEL_GRACE_MS : undefined,
+        ),
       )
-      if (requestSignal.aborted) {
-        call.cancelRequested = true
-        controller.abort()
-        await waitFor(call.settled, 5000)
+      if (aborted) {
+        this.requestCallCancel(call)
+        await waitFor(call.settled, START_CANCEL_WAIT_MS)
       }
       return { ok: true, value: { call: call.id } }
     }
@@ -1088,17 +1120,23 @@ export class ForgeOperations {
       this.addCodeCall(state, this.codeCallRecord(skill, tool, args, startedAt, settled.outcome))
       return this.codeReply(settled.outcome, { skill, tool })
     }
+    const aborted = requestSignal.aborted
     const call = this.newStartedCall(state, skill, tool, semantics, args, startedAt, invocationId, controller)
     this.registerStartedCall(state, call)
     call.settled = this.finishStartedCall(
       state,
       call,
-      this.settleDispatched(skill, semantics, dispatched, controller.signal),
+      this.settleDispatched(
+        skill,
+        semantics,
+        dispatched,
+        controller.signal,
+        aborted ? EARLY_CANCEL_GRACE_MS : undefined,
+      ),
     )
-    if (requestSignal.aborted) {
-      call.cancelRequested = true
-      controller.abort()
-      await waitFor(call.settled, 5000)
+    if (aborted) {
+      this.requestCallCancel(call)
+      await waitFor(call.settled, START_CANCEL_WAIT_MS)
     }
     return { ok: true, value: { call: call.id, invocation_id: invocationId } }
   }
@@ -1152,6 +1190,7 @@ export class ForgeOperations {
     spec: GatewayTool | undefined,
     semantics: string | undefined,
     signal: AbortSignal,
+    cancelGraceMs: number | undefined,
   ): Promise<{ readonly outcome: ToolOutcome; readonly cancelRequested: boolean }> {
     return this.toolCall(call.skill, call.tool, args, {
       wait: false,
@@ -1161,7 +1200,7 @@ export class ForgeOperations {
       async dispatched => {
         const invocationId = dispatched['invocationId']
         if (typeof invocationId === 'string') call.invocationId = invocationId
-        return this.settleDispatched(call.skill, semantics, dispatched, signal)
+        return this.settleDispatched(call.skill, semantics, dispatched, signal, cancelGraceMs)
       },
       (error: unknown) => {
         if (signal.aborted) {
@@ -1221,7 +1260,7 @@ export class ForgeOperations {
         if (timeout === undefined) {
           await settled
         } else {
-          const finished = await waitFor(settled, Math.max(0, timeout))
+          const finished = await waitFor(settled, Math.min(MAX_TIMER_MS, Math.max(0, timeout)))
           if (!finished) return { ok: true, value: { finished: false } }
         }
       }
@@ -1242,8 +1281,7 @@ export class ForgeOperations {
     const call = state.started.get(id)
     if (call === undefined) return this.unknownCallReply(id)
     if (call.outcome === undefined && call.status === undefined) {
-      call.cancelRequested = true
-      call.controller?.abort()
+      this.requestCallCancel(call)
       if (call.settled !== undefined) await call.settled
     }
     const status = call.outcome?.kind ?? call.status
@@ -1281,11 +1319,26 @@ export class ForgeOperations {
   private async onCodeStop(state: CodeSessionState, ended: boolean): Promise<void> {
     const active = [...state.started.values()].filter(call => call.outcome === undefined && call.status === undefined)
     for (const call of active) {
-      call.cancelRequested = true
-      call.controller?.abort()
+      this.requestCallCancel(call)
     }
     await Promise.all(active.map(call => call.settled ?? Promise.resolve()))
     if (ended) state.started.clear()
+  }
+
+  private requestCallCancel(call: StartedCall): void {
+    if (call.outcome !== undefined || call.status !== undefined) return
+    call.cancelRequested = true
+    const calls = call.calls
+    const record = call.record
+    if (calls !== undefined && record !== undefined && record.cancelRequested !== true) {
+      const index = calls.indexOf(record)
+      if (index !== -1) {
+        const updated: CodeCallRecord = { ...record, cancelRequested: true }
+        calls[index] = updated
+        call.record = updated
+      }
+    }
+    call.controller?.abort()
   }
 
   private noteDisposedCall(
@@ -1346,11 +1399,16 @@ export class ForgeOperations {
     semantics: string | undefined,
     dispatched: Record<string, unknown>,
     signal: AbortSignal,
+    cancelGraceMs?: number,
   ): Promise<{ readonly outcome: ToolOutcome; readonly cancelRequested: boolean }> {
     const invocationId = dispatched['invocationId']
     if (typeof invocationId === 'string') {
       try {
-        const waited = await this.invocationWait(skill, invocationId, 2_147_483_647, { signal, pollIntervalMs: 200 })
+        const waited = await this.invocationWait(skill, invocationId, 2_147_483_647, {
+          signal,
+          pollIntervalMs: 200,
+          ...(cancelGraceMs === undefined ? {} : { cancelGraceMs }),
+        })
         return { outcome: invocationOutcome(waited), cancelRequested: waited.cancelRequested === true }
       } catch (error) {
         return { outcome: { kind: 'unknown', message: errorText(error) }, cancelRequested: false }
